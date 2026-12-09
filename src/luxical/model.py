@@ -36,6 +36,11 @@ class LuxicalEmbeddingModel:
     thermal_layout: ThermalEmbeddingLayout | None = None
 
     def __post_init__(self) -> None:
+        if self.vocab_size != self.dense_projector.input_dim:
+            raise ValueError(
+                f"Lexical vocabulary size ({self.vocab_size}) must match "
+                f"dense_projector input_dim ({self.dense_projector.input_dim})."
+            )
         if (
             self.thermal_layout is not None
             and self.thermal_layout.embedding_dim != self.dense_projector.output_dim
@@ -182,6 +187,8 @@ class LuxicalEmbeddingModel:
         out: NDArray[np.float32] | None = None,
     ) -> NDArray[np.float32]:
         """Embed a batch of texts with the full Luxical pipeline and return a NumPy array."""
+        if batch_size < 1:
+            raise ValueError("batch_size must be >= 1.")
         num_texts = len(texts)
         if out is None:
             out = np.empty(

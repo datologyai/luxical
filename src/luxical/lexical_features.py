@@ -44,6 +44,10 @@ def flatten_tokenized_documents(
     offsets[0] = 0
     cursor = 0
     for i, doc in enumerate(docs):
+        if doc.ndim != 1:
+            raise ValueError(
+                f"Each tokenized document must be 1D, got shape {doc.shape}."
+            )
         cursor += int(doc.shape[0])
         offsets[i + 1] = cursor
     flat_tokens = np.concatenate(docs) if cursor > 0 else np.empty(0, dtype=np.uint32)
@@ -58,6 +62,8 @@ class LexicalFeatureExtractor:
     idf_values: NDArray[np.float32]
 
     def __post_init__(self) -> None:
+        if self.ngram_keys.ndim != 1 or self.ngram_values.ndim != 1:
+            raise ValueError("ngram_keys and ngram_values must be 1D arrays.")
         if self.ngram_keys.shape != self.ngram_values.shape:
             raise ValueError("ngram_keys and ngram_values must have matching shapes.")
         if self.vocabulary_ngrams.ndim != 2:

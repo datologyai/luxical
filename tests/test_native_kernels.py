@@ -219,3 +219,22 @@ def test_arrow_large_list_slices_and_nulls_handled_accurately() -> None:
         emb_nulls = model.embed_tokens(with_nulls).numpy()
         emb_empty = model.embed_tokens(without_nulls).numpy()
     np.testing.assert_allclose(emb_nulls, emb_empty, rtol=1e-5, atol=1e-6)
+
+
+def test_empty_batches_and_invalid_batch_size() -> None:
+    model, texts = _make_tiered_model()
+    with torch.inference_mode():
+        assert model.embed_texts([]).shape == (0, model.embedding_dim)
+        assert model.embed_tokens([]).shape == (0, model.embedding_dim)
+        assert model.batch_embed_texts([]).shape == (0, model.embedding_dim)
+        assert model.batch_embed_texts(pa.array([], type=pa.string())).shape == (
+            0,
+            model.embedding_dim,
+        )
+
+    with pytest.raises(ValueError, match="batch_size"):
+        model.batch_embed_texts(texts, batch_size=0)
+    with pytest.raises(ValueError, match="batch_size"):
+        model.batch_embed_texts(texts, batch_size=-4)
+    with pytest.raises(ValueError, match="1D"):
+        model.embed_tokens([np.zeros((2, 2), dtype=np.uint32)])
