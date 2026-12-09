@@ -57,7 +57,8 @@ impl DocCountMap {
             let k = unsafe { *self.keys.get_unchecked(slot) };
             if k == key {
                 unsafe {
-                    *self.counts.get_unchecked_mut(slot) += 1;
+                    let c = self.counts.get_unchecked_mut(slot);
+                    *c = c.saturating_add(1);
                 }
                 return;
             }
@@ -129,11 +130,7 @@ impl WorkerScratch {
 
 /// Convert deduplicated n-gram counts into L2-normalized TF-IDF `(vocab_idx, value)` pairs.
 #[inline]
-fn count_map_to_tfidf_entries(
-    counts: &DocCountMap,
-    idf_values: &[f32],
-    l2_normalize: bool,
-) -> Vec<(u32, f32)> {
+fn count_map_to_tfidf_entries(counts: &DocCountMap, idf_values: &[f32]) -> Vec<(u32, f32)> {
     if counts.is_empty() {
         return Vec::new();
     }
@@ -144,7 +141,7 @@ fn count_map_to_tfidf_entries(
         norm_sq += (w as f64) * (w as f64);
         entries.push((idx, w));
     }
-    if l2_normalize && norm_sq > 0.0 {
+    if norm_sq > 0.0 {
         let inv_norm = (1.0 / norm_sq.sqrt()) as f32;
         for (_, w) in entries.iter_mut() {
             *w *= inv_norm;
@@ -180,11 +177,7 @@ pub fn texts_to_sharded_csr_full(
             vocab.scan_tokens(&scratch.token_ids, max_ngram_length, |idx| {
                 scratch.counts.increment(idx)
             });
-            Ok(count_map_to_tfidf_entries(
-                &scratch.counts,
-                idf_values,
-                true,
-            ))
+            Ok(count_map_to_tfidf_entries(&scratch.counts, idf_values))
         })
         .collect();
 
@@ -213,7 +206,7 @@ pub fn flat_tokens_to_sharded_csr_full(
                 vocab.scan_tokens(&flat_tokens[start..end], max_ngram_length, |idx| {
                     counts.increment(idx)
                 });
-                count_map_to_tfidf_entries(counts, idf_values, true)
+                count_map_to_tfidf_entries(counts, idf_values)
             },
         )
         .collect();
@@ -340,7 +333,7 @@ mod tests {
             [1, 2, 3],
         ];
         let flat: Vec<u32> = vocab.iter().flat_map(|r| r.iter().copied()).collect();
-        let keys = hash_ngrams_parallel(&flat, max_len);
+        let keys = hash_ngrams_parallel(&flat, vocab.len(), max_len);
         let vals: Vec<u32> = (0..vocab.len() as u32).collect();
         let table = VocabTable::from_keys_and_vals(&keys, &vals).unwrap();
         let idf = vec![1.0, 1.5, 2.0, 2.5, 3.0, 3.5];

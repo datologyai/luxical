@@ -29,13 +29,15 @@ impl TierLayout {
             if v == 0 || s == 0 {
                 return Err("EmbeddingTierSpec vocab_size and num_shards must be >= 1.".to_string());
             }
-            total_vocab += v;
+            total_vocab = total_vocab
+                .checked_add(v)
+                .ok_or_else(|| "Total tier vocab_size overflowed usize.".to_string())?;
         }
 
         let mut cursor = total_vocab;
         let mut tiers = Vec::with_capacity(raw_tiers.len());
         let mut tier_lows = Vec::with_capacity(raw_tiers.len());
-        let mut tier_bag_starts = Vec::with_capacity(raw_tiers.len() + 1);
+        let mut tier_bag_starts: Vec<usize> = Vec::with_capacity(raw_tiers.len() + 1);
         tier_bag_starts.push(0);
 
         for &(vocab_size, num_shards) in raw_tiers {
@@ -49,7 +51,12 @@ impl TierLayout {
                 col_high,
             });
             tier_lows.push(col_low);
-            tier_bag_starts.push(*tier_bag_starts.last().unwrap() + num_shards);
+            let next_bag = tier_bag_starts
+                .last()
+                .unwrap()
+                .checked_add(num_shards)
+                .ok_or_else(|| "Total tier num_shards overflowed usize.".to_string())?;
+            tier_bag_starts.push(next_bag);
         }
 
         let total_bags = *tier_bag_starts.last().unwrap();
@@ -170,7 +177,12 @@ pub fn pack_sharded_csr<R: SparseRowSource + ?Sized>(
 
     let mut tier_offset_starts = vec![0usize; num_tiers + 1];
     for (t, tier) in layout.tiers.iter().enumerate() {
-        tier_offset_starts[t + 1] = tier_offset_starts[t] + batch_size * tier.num_shards + 1;
+        let bags = batch_size
+            .checked_mul(tier.num_shards)
+            .and_then(|n| n.checked_add(1))
+            .and_then(|n| tier_offset_starts[t].checked_add(n))
+            .ok_or_else(|| "Tier offset buffer size overflowed usize.".to_string())?;
+        tier_offset_starts[t + 1] = bags;
     }
 
     if batch_size == 0 {
@@ -338,5 +350,11 @@ mod tests {
         assert!(validate_offsets(&[0, 5, 3], 10, "offsets").is_err());
         assert!(validate_offsets(&[0, 11], 10, "offsets").is_err());
         assert!(validate_offsets(&[0, 5, 10], 10, "offsets").is_ok());
+    }
+
+    #[test]
+    fn test_tier_layout_rejects_overflow() {
+        assert!(TierLayout::new(&[(usize::MAX, 1), (1, 1)]).is_err());
+        assert!(TierLayout::new(&[(1, usize::MAX), (1, 1)]).is_err());
     }
 }

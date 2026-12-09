@@ -84,6 +84,11 @@ impl NativeFeaturizer {
             pyo3::exceptions::PyValueError::new_err("idf_values must be C-contiguous float32.")
         })?;
         let vocab_size = idfs.len();
+        if vocab_size >= u32::MAX as usize {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "vocab_size must be < 2^32 - 1.",
+            ));
+        }
         for &v in vals {
             if (v as usize) >= vocab_size {
                 return Err(pyo3::exceptions::PyValueError::new_err(format!(
@@ -235,11 +240,12 @@ fn hash_ngrams<'py>(
     ngrams: PyReadonlyArray2<'_, u32>,
 ) -> PyResult<Bound<'py, PyArray1<i64>>> {
     let shape = ngrams.shape();
+    let num_rows = shape[0];
     let width = shape[1];
     let flat = ngrams.as_slice().map_err(|_| {
         pyo3::exceptions::PyValueError::new_err("ngrams must be a C-contiguous 2D uint32 array.")
     })?;
-    let hashes = py.allow_threads(|| hash_ngrams_parallel(flat, width));
+    let hashes = py.allow_threads(|| hash_ngrams_parallel(flat, num_rows, width));
     Ok(PyArray1::from_vec(py, hashes))
 }
 

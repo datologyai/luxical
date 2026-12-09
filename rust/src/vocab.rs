@@ -36,11 +36,13 @@ pub fn fnv1a_pad_empty(mut h: u64, remaining: usize) -> u64 {
 
 /// Hash a 2D row-major array of `(num_ngrams, max_ngram_length)` `u32` tokens
 /// into `i64` keys matching `luxical.ngrams.fnv1a_hash_array_to_int64`.
-pub fn hash_ngrams_parallel(ngrams_flat: &[u32], width: usize) -> Vec<i64> {
-    if width == 0 || ngrams_flat.is_empty() {
+pub fn hash_ngrams_parallel(ngrams_flat: &[u32], num_rows: usize, width: usize) -> Vec<i64> {
+    if num_rows == 0 {
         return Vec::new();
     }
-    let num_rows = ngrams_flat.len() / width;
+    if width == 0 {
+        return vec![FNV_OFFSET_BASIS_64 as i64; num_rows];
+    }
     (0..num_rows)
         .into_par_iter()
         .map(|row| {
@@ -285,7 +287,7 @@ mod tests {
             [2, 3, 1],
         ];
         let flat: Vec<u32> = vocab.iter().flat_map(|r| r.iter().copied()).collect();
-        let keys = hash_ngrams_parallel(&flat, max_len);
+        let keys = hash_ngrams_parallel(&flat, vocab.len(), max_len);
         let vals: Vec<u32> = (0..vocab.len() as u32).collect();
         let table = VocabTable::from_keys_and_vals(&keys, &vals).unwrap();
 
@@ -294,5 +296,12 @@ mod tests {
         table.scan_tokens(&tokens, max_len, |idx| counts[idx as usize] += 1);
         // [1]: 2x, [2]: 2x, [1,2]: 2x, [2,3,1]: 1x
         assert_eq!(counts, vec![2, 2, 2, 1]);
+    }
+
+    #[test]
+    fn test_hash_ngrams_zero_width_returns_offset_basis_per_row() {
+        let hashes = hash_ngrams_parallel(&[], 3, 0);
+        assert_eq!(hashes, vec![FNV_OFFSET_BASIS_64 as i64; 3]);
+        assert!(hash_ngrams_parallel(&[], 0, 0).is_empty());
     }
 }

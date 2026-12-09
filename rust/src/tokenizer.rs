@@ -1,7 +1,7 @@
 use arrow::pyarrow::{FromPyArrow, ToPyArrow};
 use arrow_array::array::{LargeListArray, LargeStringArray};
 use arrow_array::builder::{LargeListBuilder, UInt32Builder};
-use arrow_array::{Array, ArrayRef, StringArray};
+use arrow_array::{Array, StringArray};
 use arrow_data::ArrayData;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PySequence, PyString};
@@ -12,8 +12,8 @@ use tokenizers::{canonicalize_str, from_json, to_json};
 /// Owned text batch extracted from either a PyArrow `StringArray`/`LargeStringArray`
 /// or a Python `Sequence[str]`, safe to process across Rayon threads with GIL released.
 pub enum TextBatch {
-    ArrowString(ArrayRef),
-    ArrowLargeString(ArrayRef),
+    ArrowString(StringArray),
+    ArrowLargeString(LargeStringArray),
     FlatStrings { data: String, offsets: Vec<usize> },
 }
 
@@ -23,11 +23,11 @@ impl TextBatch {
         if texts.hasattr("__arrow_c_array__")? || texts.hasattr("_export_to_c")? {
             let array_data = ArrayData::from_pyarrow_bound(texts)?;
             let array = arrow_array::make_array(array_data);
-            if array.as_any().is::<StringArray>() {
-                return Ok(TextBatch::ArrowString(array));
+            if let Some(sa) = array.as_any().downcast_ref::<StringArray>() {
+                return Ok(TextBatch::ArrowString(sa.clone()));
             }
-            if array.as_any().is::<LargeStringArray>() {
-                return Ok(TextBatch::ArrowLargeString(array));
+            if let Some(sa) = array.as_any().downcast_ref::<LargeStringArray>() {
+                return Ok(TextBatch::ArrowLargeString(sa.clone()));
             }
             return Err(pyo3::exceptions::PyTypeError::new_err(
                 "Expected a pyarrow StringArray, LargeStringArray, or Sequence[str].",
@@ -70,16 +70,14 @@ impl TextBatch {
     #[inline]
     pub fn get(&self, i: usize) -> Option<&str> {
         match self {
-            TextBatch::ArrowString(arr) => {
-                let sa = arr.as_any().downcast_ref::<StringArray>().unwrap();
+            TextBatch::ArrowString(sa) => {
                 if sa.is_null(i) {
                     None
                 } else {
                     Some(sa.value(i))
                 }
             }
-            TextBatch::ArrowLargeString(arr) => {
-                let sa = arr.as_any().downcast_ref::<LargeStringArray>().unwrap();
+            TextBatch::ArrowLargeString(sa) => {
                 if sa.is_null(i) {
                     None
                 } else {
