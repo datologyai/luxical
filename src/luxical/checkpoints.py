@@ -379,9 +379,14 @@ def _dense_layers_as_numpy(network: SparseToDenseNetwork) -> list[NDArray[np.flo
     ]
 
 
+_NUMBA_UNPACK_DICT: Any = None
+_NUMBA_PACK_DICT: Any = None
+
+
 def unpack_integer_dict(
     integer_dict: Any,
 ) -> tuple[NDArray[Any], NDArray[Any]]:
+    global _NUMBA_UNPACK_DICT
     import numba
 
     key_dtype = numba.np.numpy_support.as_dtype(integer_dict._numba_type_.key_type)  # type: ignore[attr-defined]
@@ -389,19 +394,24 @@ def unpack_integer_dict(
     keys = np.empty(len(integer_dict), dtype=key_dtype)
     values = np.empty(len(integer_dict), dtype=value_dtype)
 
-    @numba.njit
-    def _unpack(d: Any, ks: NDArray[Any], vs: NDArray[Any]) -> None:
-        for index, (key, value) in enumerate(d.items()):
-            ks[index] = key
-            vs[index] = value
+    if _NUMBA_UNPACK_DICT is None:
 
-    _unpack(integer_dict, keys, values)
+        @numba.njit
+        def _unpack(d: Any, ks: NDArray[Any], vs: NDArray[Any]) -> None:
+            for index, (key, value) in enumerate(d.items()):
+                ks[index] = key
+                vs[index] = value
+
+        _NUMBA_UNPACK_DICT = _unpack
+
+    _NUMBA_UNPACK_DICT(integer_dict, keys, values)
     return keys, values
 
 
 def pack_integer_dict(
     keys: NDArray[T_IntDictKey], values: NDArray[T_IntDictValue]
 ) -> Any:
+    global _NUMBA_PACK_DICT
     import numba
     from numba.typed import Dict as NumbaTypedDict
 
@@ -413,10 +423,14 @@ def pack_integer_dict(
         n_keys=len(keys),
     )
 
-    @numba.njit
-    def _pack(d: Any, ks: NDArray[Any], vs: NDArray[Any]) -> None:
-        for key, value in zip(ks, vs):
-            d[key] = value
+    if _NUMBA_PACK_DICT is None:
 
-    _pack(integer_dict, keys, values)
+        @numba.njit
+        def _pack(d: Any, ks: NDArray[Any], vs: NDArray[Any]) -> None:
+            for key, value in zip(ks, vs):
+                d[key] = value
+
+        _NUMBA_PACK_DICT = _pack
+
+    _NUMBA_PACK_DICT(integer_dict, keys, values)
     return integer_dict

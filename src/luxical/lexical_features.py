@@ -19,15 +19,23 @@ def flatten_tokenized_documents(
     """Pack tokenized documents into contiguous `(flat_tokens, doc_offsets)` buffers."""
     if isinstance(tokenized_documents, pa.LargeListArray):
         arrow_tokens: Any = tokenized_documents
-        values = np.asarray(
-            arrow_tokens.values.to_numpy(zero_copy_only=False),
-            dtype=np.uint32,
-        )
-        offsets = np.asarray(
-            arrow_tokens.offsets.to_numpy(zero_copy_only=False),
-            dtype=np.int64,
-        )
-        return np.ascontiguousarray(values), np.ascontiguousarray(offsets)
+        if arrow_tokens.null_count == 0:
+            values = np.asarray(
+                arrow_tokens.values.to_numpy(zero_copy_only=False),
+                dtype=np.uint32,
+            )
+            offsets = np.asarray(
+                arrow_tokens.offsets.to_numpy(zero_copy_only=False),
+                dtype=np.int64,
+            )
+            return np.ascontiguousarray(values), np.ascontiguousarray(offsets)
+        # Fallback when list entries contain Arrow nulls so masked tokens are skipped.
+        tokenized_documents = [
+            np.empty(0, dtype=np.uint32)
+            if item is None
+            else np.asarray(item, dtype=np.uint32)
+            for item in arrow_tokens.to_numpy(zero_copy_only=False)
+        ]
 
     docs = [np.ascontiguousarray(doc, dtype=np.uint32) for doc in tokenized_documents]
     if not docs:

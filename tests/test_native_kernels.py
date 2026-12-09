@@ -159,3 +159,63 @@ def test_embed_texts_preserves_autograd_gradients_during_training() -> None:
     )
     for g_fused, g_ref in zip(fused_grads, ref_grads, strict=True):
         torch.testing.assert_close(g_fused, g_ref, rtol=1e-5, atol=1e-6)
+
+
+def test_bare_str_and_bytes_rejected_by_native_text_batch() -> None:
+    model, _ = _make_tiered_model()
+    with pytest.raises(TypeError):
+        model.tokenizer.tokenize("bare string")  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        model.embed_texts("bare string")  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        model.embed_texts(b"bare bytes")  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    "bad_offsets",
+    [
+        np.array([], dtype=np.int64),
+        np.array([-1, 2], dtype=np.int64),
+        np.array([0, 3, 2], dtype=np.int64),
+        np.array([0, 10], dtype=np.int64),
+    ],
+)
+def test_native_featurizer_rejects_malformed_doc_offsets(
+    bad_offsets: np.ndarray,
+) -> None:
+    model, _ = _make_tiered_model()
+    featurizer = model.lexical_feature_extractor.native_featurizer
+    tokens = np.array([1, 2, 3], dtype=np.uint32)
+    tier_specs = [
+        (t.vocab_size, t.num_shards) for t in model.dense_projector.embedding_tiers
+    ]
+
+    with pytest.raises(ValueError):
+        featurizer.bow_from_flat_tokens(tokens, bad_offsets)
+    with pytest.raises(ValueError):
+        featurizer.tfidf_from_flat_tokens(tokens, bad_offsets)
+    with pytest.raises(ValueError):
+        featurizer.flat_tokens_to_sharded_csr(tokens, bad_offsets, tier_specs)
+
+
+def test_arrow_large_list_slices_and_nulls_handled_accurately() -> None:
+    model, texts = _make_tiered_model()
+    token_arrow = model.tokenizer.tokenize(
+        pa.array(texts, type=pa.string()), add_special_tokens=False
+    )
+    sliced = token_arrow.slice(1, 3)
+    with torch.inference_mode():
+        emb_sliced = model.embed_tokens(sliced).numpy()
+        emb_ref = model.embed_texts(texts[1:4]).numpy()
+    np.testing.assert_allclose(emb_sliced, emb_ref, rtol=1e-5, atol=1e-6)
+
+    with_nulls = pa.array([[1, 2], None, [3, 4]], type=pa.large_list(pa.uint32()))
+    without_nulls = [
+        np.array([1, 2], dtype=np.uint32),
+        np.empty(0, dtype=np.uint32),
+        np.array([3, 4], dtype=np.uint32),
+    ]
+    with torch.inference_mode():
+        emb_nulls = model.embed_tokens(with_nulls).numpy()
+        emb_empty = model.embed_tokens(without_nulls).numpy()
+    np.testing.assert_allclose(emb_nulls, emb_empty, rtol=1e-5, atol=1e-6)

@@ -229,36 +229,39 @@ pub fn pack_sharded_csr<R: SparseRowSource + ?Sized>(
     let flat_val_addr = flat_values.as_mut_ptr() as usize;
     let flat_off_addr = flat_offsets.as_mut_ptr() as usize;
 
-    (0..batch_size).into_par_iter().for_each(|row| {
-        let mut heads = vec![0usize; total_bags];
-        let b_counts = &row_bag_counts[row * total_bags..(row + 1) * total_bags];
-        for t in 0..num_tiers {
-            let s_t = layout.tiers[t].num_shards;
-            let bag_base = layout.tier_bag_starts[t];
-            let off_base = tier_offset_starts[t] + row * s_t;
-            let global_start = tier_nnz_starts[t];
-            let mut local_running = row_tier_bases[row * num_tiers + t];
-            for shard in 0..s_t {
-                let b = bag_base + shard;
-                heads[b] = global_start + local_running;
-                local_running += b_counts[b];
-                unsafe {
-                    *(flat_off_addr as *mut i64).add(off_base + shard + 1) = local_running as i64;
+    (0..batch_size).into_par_iter().for_each_init(
+        || vec![0usize; total_bags],
+        |heads, row| {
+            let b_counts = &row_bag_counts[row * total_bags..(row + 1) * total_bags];
+            for t in 0..num_tiers {
+                let s_t = layout.tiers[t].num_shards;
+                let bag_base = layout.tier_bag_starts[t];
+                let off_base = tier_offset_starts[t] + row * s_t;
+                let global_start = tier_nnz_starts[t];
+                let mut local_running = row_tier_bases[row * num_tiers + t];
+                for shard in 0..s_t {
+                    let b = bag_base + shard;
+                    heads[b] = global_start + local_running;
+                    local_running += b_counts[b];
+                    unsafe {
+                        *(flat_off_addr as *mut i64).add(off_base + shard + 1) =
+                            local_running as i64;
+                    }
                 }
             }
-        }
 
-        rows.for_each_entry(row, |idx_i64, val| {
-            let (t, local_idx, shard) = layout.resolve(idx_i64 as usize);
-            let b = layout.tier_bag_starts[t] + shard;
-            let pos = heads[b];
-            heads[b] = pos + 1;
-            unsafe {
-                *(flat_idx_addr as *mut i64).add(pos) = local_idx as i64;
-                *(flat_val_addr as *mut f32).add(pos) = val;
-            }
-        });
-    });
+            rows.for_each_entry(row, |idx_i64, val| {
+                let (t, local_idx, shard) = layout.resolve(idx_i64 as usize);
+                let b = layout.tier_bag_starts[t] + shard;
+                let pos = heads[b];
+                heads[b] = pos + 1;
+                unsafe {
+                    *(flat_idx_addr as *mut i64).add(pos) = local_idx as i64;
+                    *(flat_val_addr as *mut f32).add(pos) = val;
+                }
+            });
+        },
+    );
 
     Ok(ShardedCsrBuffers {
         flat_indices,

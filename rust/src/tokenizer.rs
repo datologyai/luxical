@@ -4,7 +4,7 @@ use arrow_array::builder::{LargeListBuilder, UInt32Builder};
 use arrow_array::{Array, ArrayRef, StringArray};
 use arrow_data::ArrayData;
 use pyo3::prelude::*;
-use pyo3::types::PySequence;
+use pyo3::types::{PyBytes, PySequence, PyString};
 use rayon::prelude::*;
 use tokenizers::pipeline::{EncodeOptions, Tokenizer};
 use tokenizers::{canonicalize_str, from_json, to_json};
@@ -35,6 +35,11 @@ impl TextBatch {
         }
 
         // Direct Python Sequence[str] extraction into one contiguous buffer (no Arrow round-trip).
+        if texts.is_instance_of::<PyString>() || texts.is_instance_of::<PyBytes>() {
+            return Err(pyo3::exceptions::PyTypeError::new_err(
+                "Expected a pyarrow StringArray, LargeStringArray, or Sequence[str], not str/bytes.",
+            ));
+        }
         let seq = texts.downcast::<PySequence>().map_err(|_| {
             pyo3::exceptions::PyTypeError::new_err(
                 "Expected a pyarrow StringArray, LargeStringArray, or Sequence[str].",
