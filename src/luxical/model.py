@@ -10,8 +10,15 @@ from numpy.typing import NDArray
 from torch import Tensor
 from tqdm.auto import tqdm
 
-from luxical.lexical_features import LexicalFeatureExtractor
-from luxical.sparse_to_dense import ShardedCsrBatch, SparseToDenseNetwork
+from luxical.lexical_features import (
+    LexicalFeatureExtractor,
+    flatten_tokenized_documents,
+)
+from luxical.sparse_to_dense import (
+    ShardedCsrBatch,
+    SparseToDenseNetwork,
+    sharded_csr_batch_from_native,
+)
 from luxical.thermal import ThermalEmbeddingLayout, combine_thermal_bands
 from luxical.tokenization import ArrowTokenizer
 
@@ -75,21 +82,21 @@ class LuxicalEmbeddingModel:
         self.dense_projector.train(mode)
         return self
 
+    def _tier_spec_tuples(self) -> list[tuple[int, int]]:
+        return [
+            (t.vocab_size, t.num_shards) for t in self.dense_projector.embedding_tiers
+        ]
+
     def tokenize(
         self,
-        texts: pa.StringArray | Sequence[str],
+        texts: pa.StringArray | pa.LargeStringArray | Sequence[str],
     ) -> Sequence[NDArray[np.uint32]]:
-        text_array = (
-            texts
-            if isinstance(texts, pa.StringArray)
-            else pa.array(texts, type=pa.string())
-        )
-        token_array = self.tokenizer.tokenize(text_array, add_special_tokens=False)
+        token_array = self.tokenizer.tokenize(texts, add_special_tokens=False)
         return token_array.to_numpy(zero_copy_only=False)
 
     def lexical_featurize(
         self,
-        tokenized_documents: Iterable[NDArray[np.uint32]],
+        tokenized_documents: pa.LargeListArray | Iterable[NDArray[np.uint32]],
     ) -> Tensor:
         return self.lexical_feature_extractor.transform(
             tokenized_documents=tokenized_documents,
@@ -100,6 +107,46 @@ class LuxicalEmbeddingModel:
         lexical_features: Tensor,
     ) -> ShardedCsrBatch:
         return self.dense_projector.shard_csr(lexical_features)
+
+    def featurize_texts_to_sharded_csr(
+        self,
+        texts: pa.StringArray | pa.LargeStringArray | Sequence[str],
+    ) -> ShardedCsrBatch:
+        """Fused Rust tokenization, n-gram TF-IDF, and tier sharding."""
+        native_out = (
+            self.lexical_feature_extractor.native_featurizer.texts_to_sharded_csr(
+                self.tokenizer,
+                texts,
+                self._tier_spec_tuples(),
+                add_special_tokens=False,
+            )
+        )
+        return sharded_csr_batch_from_native(
+            native_out,
+            self.dense_projector.embedding_tiers,
+            batch_size=len(texts),
+            vocab_size=self.vocab_size,
+        )
+
+    def featurize_tokens_to_sharded_csr(
+        self,
+        tokenized_documents: pa.LargeListArray | Iterable[NDArray[np.uint32]],
+    ) -> ShardedCsrBatch:
+        """Fused Rust n-gram TF-IDF and tier sharding from pre-tokenized documents."""
+        flat_tokens, doc_offsets = flatten_tokenized_documents(tokenized_documents)
+        native_out = (
+            self.lexical_feature_extractor.native_featurizer.flat_tokens_to_sharded_csr(
+                flat_tokens,
+                doc_offsets,
+                self._tier_spec_tuples(),
+            )
+        )
+        return sharded_csr_batch_from_native(
+            native_out,
+            self.dense_projector.embedding_tiers,
+            batch_size=len(doc_offsets) - 1,
+            vocab_size=self.vocab_size,
+        )
 
     def project_sparse_to_dense(
         self,
@@ -112,25 +159,24 @@ class LuxicalEmbeddingModel:
 
     def embed_tokens(
         self,
-        tokenized_documents: Iterable[NDArray[np.uint32]],
+        tokenized_documents: pa.LargeListArray | Iterable[NDArray[np.uint32]],
     ) -> Tensor:
-        lexical_features = self.lexical_featurize(tokenized_documents)
-        sharded = self.shard_lexical_features(lexical_features)
+        sharded = self.featurize_tokens_to_sharded_csr(tokenized_documents)
         sharded = sharded.to(self.dense_projector.device)
         return self.project_sparse_to_dense(sharded)
 
     def embed_texts(
         self,
-        texts: pa.StringArray | Sequence[str],
+        texts: pa.StringArray | pa.LargeStringArray | Sequence[str],
     ) -> Tensor:
-        tokens = self.tokenize(texts)
-        embeddings = self.embed_tokens(tokens)
-        return embeddings
+        sharded = self.featurize_texts_to_sharded_csr(texts)
+        sharded = sharded.to(self.dense_projector.device)
+        return self.project_sparse_to_dense(sharded)
 
     @torch.inference_mode()
     def batch_embed_texts(
         self,
-        texts: pa.StringArray | Sequence[str],
+        texts: pa.StringArray | pa.LargeStringArray | Sequence[str],
         batch_size: int = 4096,
         progress_bars: bool = False,
         out: NDArray[np.float32] | None = None,
@@ -147,30 +193,19 @@ class LuxicalEmbeddingModel:
         ):
             raise ValueError("Output buffer has the wrong shape or dtype.")
 
-        with (
-            tqdm(
-                total=num_texts,
-                desc="Embedding",
-                unit="text",
-                unit_scale=True,
-                disable=not progress_bars,
-            ) as progress,
-            tqdm(
-                unit="token",
-                unit_scale=True,
-                position=1,
-                disable=not progress_bars,
-            ) as token_progress,
-        ):
+        with tqdm(
+            total=num_texts,
+            desc="Embedding",
+            unit="text",
+            unit_scale=True,
+            disable=not progress_bars,
+        ) as progress:
             for start in range(0, num_texts, batch_size):
                 end = min(start + batch_size, num_texts)
                 batch_texts = texts[start:end]
-                batch_tokens = self.tokenize(batch_texts)
                 out[start:end] = (
-                    self.embed_tokens(batch_tokens).detach().cpu().float().numpy()
+                    self.embed_texts(batch_texts).detach().cpu().float().numpy()
                 )
                 if progress_bars:
-                    batch_token_count = sum(len(doc) for doc in batch_tokens)
                     progress.update(end - start)
-                    token_progress.update(batch_token_count)
         return out

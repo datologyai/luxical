@@ -1,26 +1,20 @@
 """
-This module contains tools for identifying and Bag-of-Words representing ngrams
-in pre-tokenized documents.
+This module contains tools for streaming n-gram frequency summaries over
+pre-tokenized documents.
 """
 
 from __future__ import annotations
 
-import threading
-from collections import deque
-from collections.abc import Callable
-from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import ExitStack
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from itertools import chain, islice
+from itertools import chain
 from pathlib import Path
-from typing import Any, Generic, Iterable, Iterator, TypeAlias, TypeVar
+from typing import Any, Generic, Iterable, Iterator, TypeVar
 
 import numba
 import numpy as np
-import scipy.sparse as sp
 from numba.typed import Dict as NumbaTypedDict
 from numpy.typing import NDArray
-from tqdm.auto import tqdm
 
 from luxical.misc_utils import open_binary_path
 
@@ -33,10 +27,6 @@ _SHARD_HASH_SHIFT = np.uint64(40)
 # Sharded updates hand each thread a batch of documents at a time. Larger batches amortize
 # synchronization between shards while smaller ones keep the shards' progress in step.
 SHARD_BATCH_TOKEN_BUDGET = 2**20  # 1_048_576
-BOW_PREFETCH_CHUNKS_PER_WORKER = 4
-
-_BOW_EXECUTOR_LOCK = threading.Lock()
-_BOW_EXECUTORS: dict[int, ThreadPoolExecutor] = {}
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -1225,240 +1215,6 @@ def capacity_limited_ngram_summary(
             break
 
     return state.to_summary()
-
-
-@numba.njit(parallel=True, error_model="numpy")
-def build_ngram_hash_to_idx_map(
-    ngrams: NDArray[T_Token],
-    ngram_hash_to_idx: NumbaTypedDict[np.int64, np.uint32],
-) -> None:
-    # Parallelized ngram hashing.
-    nghs = np.empty(ngrams.shape[0], dtype=np.int64)
-    for i in numba.prange(ngrams.shape[0]):
-        nghs[i] = fnv1a_hash_array_to_int64(ngrams[i])
-
-    # Non-parallelized dictionary construction.
-    for i in range(nghs.shape[0]):
-        ngram_hash_to_idx[nghs[i]] = np.uint32(i)
-
-
-@numba.njit()
-def update_ngram_counts(
-    document_tokens: NDArray[T_Token],
-    max_ngram_length: int,
-    ngram_hash_to_idx: NumbaTypedDict[np.int64, np.uint32],
-    counts: NDArray[np.uint32],
-) -> None:
-    empty_token_val = np.iinfo(document_tokens.dtype).max
-    assert not np.any(document_tokens == empty_token_val), "reserved value"
-    for ngram_length in range(1, max_ngram_length + 1):
-        num_ngrams_of_this_len = len(document_tokens) - ngram_length + 1
-        for i in range(num_ngrams_of_this_len):
-            ng = np.full(max_ngram_length, empty_token_val, dtype=document_tokens.dtype)
-            ng[:ngram_length] = document_tokens[i : i + ngram_length]
-            ngh = fnv1a_hash_array_to_int64(ng)
-            if ngh in ngram_hash_to_idx:
-                idx = ngram_hash_to_idx[ngh]
-                counts[idx] += 1
-
-
-# Using `nogil=True` allows us to parallelize calls to this function across CPU cores
-# using plain Python threads -- no multiprocessing required!
-@numba.njit(nogil=True)
-def sparse_count_unigram_in_document(
-    tokens: NDArray[T_Token],
-) -> tuple[NDArray[T_Token], NDArray[np.uint32]]:
-    """Gets the indices and counts of the unique tokens in the document."""
-    count_dict = NumbaTypedDict.empty(key_type=numba.int64, value_type=numba.uint32)
-    for token in tokens:
-        key = np.int64(token)
-        if key in count_dict:
-            count_dict[key] = np.uint32(count_dict[key] + np.uint32(1))
-        else:
-            count_dict[key] = np.uint32(1)
-    idx_array = np.empty(len(count_dict), dtype=tokens.dtype)
-    count_array = np.empty(len(count_dict), dtype=np.uint32)
-    for i, (k, v) in enumerate(count_dict.items()):
-        idx_array[i] = k
-        count_array[i] = v
-    return idx_array, count_array
-
-
-# Using `nogil=True` allows us to parallelize calls to this function across CPU cores
-# using plain Python threads -- no multiprocessing required!
-@numba.njit(nogil=True)
-def sparse_count_ngram_in_document(
-    max_ngram_length: int,
-    tokens: NDArray[T_Token],
-    ngram_hash_to_idx: NumbaTypedDict[np.int64, np.uint32],
-) -> tuple[NDArray[np.uint32], NDArray[np.uint32]]:
-    """Gets the indices and counts of the ngrams in the document."""
-    count_dict = NumbaTypedDict.empty(key_type=numba.uint32, value_type=numba.uint32)
-    empty_token_val = np.iinfo(tokens.dtype).max
-    assert not np.any(tokens == empty_token_val), "reserved value"
-    ng = np.full(max_ngram_length, empty_token_val, dtype=tokens.dtype)
-    for ngram_length in range(1, max_ngram_length + 1):
-        num_ngrams_of_this_len = len(tokens) - ngram_length + 1
-        for i in range(num_ngrams_of_this_len):
-            ng[:] = empty_token_val
-            ng[:ngram_length] = tokens[i : i + ngram_length]
-            ngh = fnv1a_hash_array_to_int64(ng)
-            if ngh in ngram_hash_to_idx:
-                idx = ngram_hash_to_idx[ngh]
-                if idx in count_dict:
-                    count_dict[idx] = np.uint32(count_dict[idx] + np.uint32(1))
-                else:
-                    count_dict[idx] = np.uint32(1)
-    idx_array = np.empty(len(count_dict), dtype=np.uint32)
-    count_array = np.empty(len(count_dict), dtype=np.uint32)
-    for i, (k, v) in enumerate(count_dict.items()):
-        idx_array[i] = k
-        count_array[i] = v
-    return idx_array, count_array
-
-
-_BowPair: TypeAlias = tuple[NDArray[np.integer[Any]], NDArray[np.uint32]]
-
-
-def _get_bow_executor(max_workers: int) -> ThreadPoolExecutor:
-    with _BOW_EXECUTOR_LOCK:
-        pool = _BOW_EXECUTORS.get(max_workers)
-        if pool is None:
-            pool = ThreadPoolExecutor(
-                max_workers=max_workers, thread_name_prefix="luxical-bow"
-            )
-            _BOW_EXECUTORS[max_workers] = pool
-        return pool
-
-
-def _iter_bow_pairs(
-    tokenized_docs: Iterable[NDArray[T_Token]],
-    count_doc: Callable[[NDArray[T_Token]], _BowPair],
-    workers: int,
-    chunk_size: int,
-) -> Iterator[_BowPair]:
-    if workers == 1:
-        yield from map(count_doc, tokenized_docs)
-        return
-    pool = _get_bow_executor(workers)
-    max_in_flight = workers * BOW_PREFETCH_CHUNKS_PER_WORKER
-    doc_iter = iter(tokenized_docs)
-
-    def _count_chunk(docs: list[NDArray[T_Token]]) -> list[_BowPair]:
-        return [count_doc(d) for d in docs]
-
-    pending: deque[Future[list[_BowPair]]] = deque()
-    try:
-        while True:
-            while len(pending) < max_in_flight:
-                chunk = list(islice(doc_iter, chunk_size))
-                if not chunk:
-                    break
-                pending.append(pool.submit(_count_chunk, chunk))
-            if not pending:
-                break
-            yield from pending.popleft().result()
-    finally:
-        for fut in pending:
-            fut.cancel()
-
-
-def _build_bow_matrix(
-    tokenized_docs: Iterable[NDArray[T_Token]],
-    count_doc: Callable[[NDArray[T_Token]], _BowPair],
-    *,
-    vocab_size: int,
-    num_workers: int,
-    worker_chunksize: int,
-    progress_bar: bool,
-    size_hint: int | None,
-) -> sp.csr_matrix:
-    workers = numba.get_num_threads() if num_workers == -1 else num_workers
-    if workers < 1 or worker_chunksize < 1:
-        raise ValueError("num_workers must be -1 or >= 1 and worker_chunksize >= 1.")
-    if size_hint is None and hasattr(tokenized_docs, "__len__"):
-        size_hint = len(tokenized_docs)  # type: ignore[arg-type]
-
-    offset = 0
-    values_chunks: list[NDArray[np.uint32]] = []
-    j_indices_chunks: list[NDArray[np.integer[Any]]] = []
-    indptr: list[int] = [0]
-    with ExitStack() as stack:
-        pbar = (
-            stack.enter_context(
-                tqdm(desc="BoW", unit="seq", unit_scale=True, total=size_hint)
-            )
-            if progress_bar
-            else None
-        )
-        pbar_tok = (
-            stack.enter_context(tqdm(unit="token", position=1, unit_scale=True))
-            if progress_bar
-            else None
-        )
-        for indices, counts in _iter_bow_pairs(
-            tokenized_docs, count_doc, workers, worker_chunksize
-        ):
-            j_indices_chunks.append(indices)
-            values_chunks.append(counts)
-            offset += len(indices)
-            indptr.append(offset)
-            if pbar is not None and pbar_tok is not None:
-                pbar.update()
-                pbar_tok.update(counts.sum())
-
-    if not j_indices_chunks:
-        return sp.csr_matrix((0, vocab_size), dtype=np.uint32)
-    j_indices = np.concatenate(j_indices_chunks)
-    values = np.concatenate(values_chunks)
-    return sp.csr_matrix(
-        (values, j_indices, indptr), shape=(len(indptr) - 1, vocab_size)
-    )
-
-
-def bow_matrix_ngrams(
-    tokenized_docs: Iterable[NDArray[T_Token]],
-    max_ngram_length: int,
-    ngram_hash_to_idx: NumbaTypedDict[np.int64, np.uint32],
-    num_workers: int = -1,
-    worker_chunksize: int = 8,
-    progress_bar: bool = True,
-    size_hint: int | None = None,
-) -> sp.csr_matrix:
-    """Create a CSR sparse matrix of ngram counts."""
-    return _build_bow_matrix(
-        tokenized_docs,
-        lambda tokens: sparse_count_ngram_in_document(
-            max_ngram_length=max_ngram_length,
-            tokens=tokens,
-            ngram_hash_to_idx=ngram_hash_to_idx,
-        ),
-        vocab_size=len(ngram_hash_to_idx),
-        num_workers=num_workers,
-        worker_chunksize=worker_chunksize,
-        progress_bar=progress_bar,
-        size_hint=size_hint,
-    )
-
-
-def bow_matrix_unigrams(
-    tokenized_docs: Iterable[NDArray[T_Token]],
-    vocab_size: int,
-    num_workers: int = -1,
-    progress_bar: bool = True,
-    worker_chunksize: int = 8,
-    size_hint: int | None = None,
-) -> sp.csr_matrix:
-    """Create a CSR sparse matrix of unigram counts."""
-    return _build_bow_matrix(
-        tokenized_docs,
-        sparse_count_unigram_in_document,
-        vocab_size=vocab_size,
-        num_workers=num_workers,
-        worker_chunksize=worker_chunksize,
-        progress_bar=progress_bar,
-        size_hint=size_hint,
-    )
 
 
 @numba.njit(error_model="numpy", inline="always")

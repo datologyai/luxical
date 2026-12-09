@@ -7,7 +7,6 @@ from pathlib import Path
 from typing import IO, Any, Generator, Iterable, Literal, cast
 
 import fsspec
-import numba
 import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -63,20 +62,15 @@ def find_project_root(marker: str = ".git") -> Path:
     raise FileNotFoundError(f"Could not find project root from {current_path}")
 
 
-@numba.njit(error_model="numpy", parallel=True)
 def fast_8bit_uniform_scalar_quantize(
     emb_matrix: NDArray[np.float32], limit: float
 ) -> NDArray[np.uint8]:
-    num_row, num_col = emb_matrix.shape
     assert limit > 0
-    out = np.empty((num_row, num_col), dtype=np.uint8)
-    bin_width = 2 * limit / 255
-    for i in numba.prange(num_row):
-        for j in range(num_col):
-            out[i, j] = round(
-                max(0, min(2 * limit, limit + emb_matrix[i, j])) / bin_width
-            )
-    return out
+    bin_width = 2.0 * limit / 255.0
+    clipped = np.clip(
+        emb_matrix.astype(np.float64, copy=False) + limit, 0.0, 2.0 * limit
+    )
+    return np.rint(clipped / bin_width).astype(np.uint8)
 
 
 def dequantize_8bit_uniform_scalar_quantized(

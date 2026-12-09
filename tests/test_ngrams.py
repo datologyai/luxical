@@ -9,8 +9,6 @@ from typing import Any
 import luxical.ngrams as ngrams_module
 from luxical.ngrams import (
     NgramSummary,
-    bow_matrix_ngrams,
-    bow_matrix_unigrams,
     capacity_limited_ngram_summary,
     merge_summaries,
     space_saving_ngram_summary,
@@ -753,51 +751,3 @@ def test_capacity_limited_ngram_summary_empty_input_with_shards() -> None:
     assert summary.approximate_counts.shape[0] == 0
     assert summary.total_ngrams_seen == 0
     assert summary.hash_collisions_skipped == 0
-
-
-def test_bow_matrix_respects_numba_threads_and_reuses_executor(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    docs = [np.array([i % 5, (i + 1) % 5, 2], dtype=np.uint32) for i in range(25)]
-    ref_uni = bow_matrix_unigrams(docs, vocab_size=5, num_workers=1, progress_bar=False)
-    ngram_map = ngrams_module.NumbaTypedDict.empty(
-        key_type=ngrams_module.numba.int64, value_type=ngrams_module.numba.uint32
-    )
-    pad = np.iinfo(np.uint32).max
-    for idx in range(5):
-        ngram_map[
-            ngrams_module.fnv1a_hash_array_to_int64(
-                np.array([idx, pad], dtype=np.uint32)
-            )
-        ] = np.uint32(idx)
-    ref_ng = bow_matrix_ngrams(
-        docs,
-        max_ngram_length=2,
-        ngram_hash_to_idx=ngram_map,
-        num_workers=1,
-        progress_bar=False,
-    )
-
-    monkeypatch.setattr(ngrams_module.numba, "get_num_threads", lambda: 3)
-    par_uni = bow_matrix_unigrams(
-        (d for d in docs),
-        vocab_size=5,
-        num_workers=-1,
-        worker_chunksize=4,
-        progress_bar=False,
-    )
-    par_ng = bow_matrix_ngrams(
-        (d for d in docs),
-        max_ngram_length=2,
-        ngram_hash_to_idx=ngram_map,
-        num_workers=-1,
-        worker_chunksize=4,
-        progress_bar=False,
-    )
-    np.testing.assert_array_equal(par_uni.toarray(), ref_uni.toarray())
-    np.testing.assert_array_equal(par_ng.toarray(), ref_ng.toarray())
-    assert ngrams_module._get_bow_executor(3) is ngrams_module._BOW_EXECUTORS[3]
-    empty_mat = bow_matrix_ngrams(
-        [], max_ngram_length=2, ngram_hash_to_idx=ngram_map, progress_bar=False
-    )
-    assert empty_mat.shape == (0, 5) and empty_mat.data is not empty_mat.indices

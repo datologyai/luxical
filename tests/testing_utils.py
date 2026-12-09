@@ -2,20 +2,16 @@ from __future__ import annotations
 
 from pathlib import Path
 
-import numba
 import numpy as np
-from numba.typed import Dict as NumbaTypedDict
 
-from arrow_tokenize import ArrowTokenizer
+from luxical._native import ArrowTokenizer
 from luxical.checkpoints import (
     LEGACY_MODEL_FORMAT_VERSION,
     _dense_layers_as_numpy,
-    unpack_integer_dict,
 )
 from luxical.lexical_features import LexicalFeatureExtractor
 from luxical.misc_utils import open_binary_path
 from luxical.model import LuxicalEmbeddingModel
-from luxical.ngrams import build_ngram_hash_to_idx_map
 from luxical.sparse_to_dense import EmbeddingTierSpec, SparseToDenseNetwork
 
 
@@ -34,8 +30,6 @@ def create_test_arrow_tokenizer() -> ArrowTokenizer:
 def create_test_model(*, legacy_embedding_relu: bool = False) -> LuxicalEmbeddingModel:
     tokenizer = create_test_arrow_tokenizer()
     vocabulary_ngrams = np.array([[1], [2], [3], [4], [5]], dtype=np.uint32)
-    ngram_index_by_hash = NumbaTypedDict.empty(numba.types.int64, numba.types.uint32)
-    build_ngram_hash_to_idx_map(vocabulary_ngrams, ngram_index_by_hash)
     idf_values = np.array([1.1, 0.9, 1.3, 1.0, 0.8], dtype=np.float32)
     layers = [
         np.array(
@@ -58,9 +52,8 @@ def create_test_model(*, legacy_embedding_relu: bool = False) -> LuxicalEmbeddin
     ]
     return LuxicalEmbeddingModel(
         tokenizer=tokenizer,
-        lexical_feature_extractor=LexicalFeatureExtractor(
+        lexical_feature_extractor=LexicalFeatureExtractor.from_vocabulary_ngrams(
             vocabulary_ngrams=vocabulary_ngrams,
-            ngram_index_by_hash=ngram_index_by_hash,
             idf_values=idf_values,
         ),
         dense_projector=SparseToDenseNetwork(
@@ -76,9 +69,7 @@ def create_test_model(*, legacy_embedding_relu: bool = False) -> LuxicalEmbeddin
 
 def write_legacy_npz_fixture(model: LuxicalEmbeddingModel, path: str | Path) -> None:
     """Create a version-1 fixture to exercise the legacy reader."""
-    ngram_keys, ngram_values = unpack_integer_dict(
-        model.lexical_feature_extractor.ngram_index_by_hash
-    )
+    ngram_keys, ngram_values = model.lexical_feature_extractor.unpacked_ngram_map
     layers = _dense_layers_as_numpy(model.dense_projector)
     with open_binary_path(str(path), "wb") as checkpoint:
         np.savez(
@@ -96,13 +87,12 @@ def write_legacy_npz_fixture(model: LuxicalEmbeddingModel, path: str | Path) -> 
 
 
 def assert_same_ngram_maps(
-    left: NumbaTypedDict[np.int64, np.uint32],
-    right: NumbaTypedDict[np.int64, np.uint32],
+    left: tuple[np.ndarray, np.ndarray],
+    right: tuple[np.ndarray, np.ndarray],
 ) -> None:
-    assert len(left) == len(right)
-    for key in left.keys():
-        assert key in right
-        assert right[key] == left[key]
+    left_map = {int(k): int(v) for k, v in zip(*left, strict=True)}
+    right_map = {int(k): int(v) for k, v in zip(*right, strict=True)}
+    assert left_map == right_map
 
 
 def assert_same_model_state(
@@ -115,8 +105,8 @@ def assert_same_model_state(
         right.lexical_feature_extractor.vocabulary_ngrams,
     )
     assert_same_ngram_maps(
-        left.lexical_feature_extractor.ngram_index_by_hash,
-        right.lexical_feature_extractor.ngram_index_by_hash,
+        left.lexical_feature_extractor.unpacked_ngram_map,
+        right.lexical_feature_extractor.unpacked_ngram_map,
     )
     np.testing.assert_array_equal(
         left.lexical_feature_extractor.idf_values,

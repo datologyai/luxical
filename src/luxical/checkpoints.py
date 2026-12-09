@@ -4,13 +4,11 @@ from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TypeVar
+from typing import Any, TypeVar
 
 import fsspec
-import numba
 import numpy as np
 import torch
-from numba.typed import Dict as NumbaTypedDict
 from numpy.typing import NDArray
 from safetensors.torch import load as load_safetensors_bytes
 from safetensors.torch import save as save_safetensors_bytes
@@ -117,9 +115,10 @@ def _build_legacy_v1_model(
     return LuxicalEmbeddingModel(
         tokenizer=tokenizer,
         lexical_feature_extractor=LexicalFeatureExtractor(
-            vocabulary_ngrams=vocabulary_ngrams,
-            ngram_index_by_hash=pack_integer_dict(ngram_keys, ngram_values),
-            idf_values=idf_values,
+            vocabulary_ngrams=np.ascontiguousarray(vocabulary_ngrams, dtype=np.uint32),
+            ngram_keys=np.ascontiguousarray(ngram_keys, dtype=np.int64),
+            ngram_values=np.ascontiguousarray(ngram_values, dtype=np.uint32),
+            idf_values=np.ascontiguousarray(idf_values, dtype=np.float32),
         ),
         dense_projector=dense,
     )
@@ -189,8 +188,8 @@ def model_from_weight_state_dict(
         )
 
     vocabulary_ngrams = _cpu_tensor(state_dict, "recognized_ngrams").numpy().copy()
-    ngram_keys = _cpu_tensor(state_dict, "ngram_keys").numpy()
-    ngram_values = _cpu_tensor(state_dict, "ngram_vals").numpy()
+    ngram_keys = _cpu_tensor(state_dict, "ngram_keys").numpy().copy()
+    ngram_values = _cpu_tensor(state_dict, "ngram_vals").numpy().copy()
     idf_tensor = _cpu_tensor(state_dict, "idf_values")
     if idf_tensor.dtype != torch.float32:
         raise ValueError(
@@ -244,7 +243,8 @@ def model_from_weight_state_dict(
         tokenizer=tokenizer,
         lexical_feature_extractor=LexicalFeatureExtractor(
             vocabulary_ngrams=vocabulary_ngrams,
-            ngram_index_by_hash=pack_integer_dict(ngram_keys, ngram_values),
+            ngram_keys=ngram_keys,
+            ngram_values=ngram_values,
             idf_values=idf_values,
         ),
         dense_projector=dense,
@@ -380,30 +380,31 @@ def _dense_layers_as_numpy(network: SparseToDenseNetwork) -> list[NDArray[np.flo
 
 
 def unpack_integer_dict(
-    integer_dict: NumbaTypedDict[T_IntDictKey, T_IntDictValue],
-) -> tuple[NDArray[T_IntDictKey], NDArray[T_IntDictValue]]:
+    integer_dict: Any,
+) -> tuple[NDArray[Any], NDArray[Any]]:
+    import numba
+
     key_dtype = numba.np.numpy_support.as_dtype(integer_dict._numba_type_.key_type)  # type: ignore[attr-defined]
     value_dtype = numba.np.numpy_support.as_dtype(integer_dict._numba_type_.value_type)  # type: ignore[attr-defined]
     keys = np.empty(len(integer_dict), dtype=key_dtype)
     values = np.empty(len(integer_dict), dtype=value_dtype)
-    _unpack_integer_dict_numba(integer_dict, keys, values)  # type: ignore[arg-type]
-    return keys, values  # type: ignore[return-value]
 
+    @numba.njit
+    def _unpack(d: Any, ks: NDArray[Any], vs: NDArray[Any]) -> None:
+        for index, (key, value) in enumerate(d.items()):
+            ks[index] = key
+            vs[index] = value
 
-@numba.njit
-def _unpack_integer_dict_numba(
-    integer_dict: NumbaTypedDict[T_IntDictKey, T_IntDictValue],
-    keys: NDArray[T_IntDictKey],
-    values: NDArray[T_IntDictValue],
-) -> None:
-    for index, (key, value) in enumerate(integer_dict.items()):
-        keys[index] = key
-        values[index] = value
+    _unpack(integer_dict, keys, values)
+    return keys, values
 
 
 def pack_integer_dict(
     keys: NDArray[T_IntDictKey], values: NDArray[T_IntDictValue]
-) -> NumbaTypedDict[T_IntDictKey, T_IntDictValue]:
+) -> Any:
+    import numba
+    from numba.typed import Dict as NumbaTypedDict
+
     if len(keys) != len(values):
         raise ValueError("Keys and values must have matching lengths.")
     integer_dict = NumbaTypedDict.empty(
@@ -411,15 +412,11 @@ def pack_integer_dict(
         value_type=numba.from_dtype(values.dtype),
         n_keys=len(keys),
     )
-    _pack_integer_dict_numba(integer_dict, keys, values)
+
+    @numba.njit
+    def _pack(d: Any, ks: NDArray[Any], vs: NDArray[Any]) -> None:
+        for key, value in zip(ks, vs):
+            d[key] = value
+
+    _pack(integer_dict, keys, values)
     return integer_dict
-
-
-@numba.njit
-def _pack_integer_dict_numba(
-    integer_dict: NumbaTypedDict[T_IntDictKey, T_IntDictValue],
-    keys: NDArray[T_IntDictKey],
-    values: NDArray[T_IntDictValue],
-) -> None:
-    for key, value in zip(keys, values):
-        integer_dict[key] = value

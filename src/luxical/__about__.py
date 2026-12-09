@@ -1,4 +1,8 @@
+from importlib.metadata import PackageNotFoundError, version
+
 __all__ = ["__version__"]
 
-# Project version for packaging and runtime access.
-__version__ = "2.0.0"
+try:
+    __version__ = version("luxical")
+except PackageNotFoundError:
+    __version__ = "2.1.0.dev0"
