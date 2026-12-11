@@ -8,19 +8,17 @@ disk. For now we just will keep the limit at 5M docs and 200M ngrams.
 """
 
 import logging
+import os
 from multiprocessing.pool import ThreadPool
-from pathlib import Path
-from tempfile import TemporaryDirectory
 from typing import Iterable
 
 import fsspec
 import numpy as np
+import psutil
 import pyarrow.parquet as pq
 from numpy.typing import NDArray
 from tqdm.auto import tqdm
 from tqdm.contrib.logging import logging_redirect_tqdm
-import psutil
-import os
 
 from luxical.ngrams import space_saving_ngram_summary
 from luxical.tokenization import ArrowTokenizer, load_arrow_tokenizer_from_pretrained
@@ -60,7 +58,9 @@ def stream_tokenized_docs(
             table = pq.read_table(in_path)
             for chunk in table.to_batches():
                 text_array = chunk["text"]
-                token_array = arrow_tokenizer.tokenize(text_array)
+                token_array = arrow_tokenizer.tokenize(
+                    text_array, add_special_tokens=False
+                )
                 token_ndarrays = token_array.to_numpy(zero_copy_only=False)
                 for doc_tokens in token_ndarrays:
                     yield doc_tokens
@@ -107,10 +107,7 @@ if __name__ == "__main__":
         f"Summarized {ss_summary.total_ngrams_seen:,} ngrams (n={NGRAM_SIZE}), skipping "
         f"{ss_summary.hash_collisions_skipped:,} due to hash collisions."
     )
-    with TemporaryDirectory(dir=Path.cwd()) as temp_dir:
-        temp_path = Path(temp_dir) / "ngram_summary_5mdoc.npz"
-        logger.info(f"Saving the ngram summary to {temp_path}...")
-        ss_summary.save_npz(temp_path)
-        logger.info(f"Uploading the ngram summary to {OUTPUT_DIR_URL}...")
-        s3.put(temp_path, OUTPUT_DIR_URL)
-    logger.info(f"Successfully saved the ngram summary to {OUTPUT_DIR_URL}.")
+    output_uri = f"{OUTPUT_DIR_URL.rstrip('/')}/ngram_summary_5mdoc.npz"
+    logger.info(f"Saving the ngram summary to {output_uri}...")
+    ss_summary.save_npz(output_uri)
+    logger.info(f"Successfully saved the ngram summary to {output_uri}.")

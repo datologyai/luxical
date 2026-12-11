@@ -1,0 +1,18 @@
+{
+  "baseline": "char_ngram_cosine",
+  "metrics": {
+    "error_rate@1": 0.36348,
+    "error_rate@10": 0.20365999999999995,
+    "error_rate@100": 0.11082000000000003,
+    "error_rate@1000": 0.05074000000000001,
+    "error_rate@10000": 0.015000000000000013,
+    "recall@1": 0.63652,
+    "recall@10": 0.79634,
+    "recall@100": 0.88918,
+    "recall@1000": 0.94926,
+    "recall@10000": 0.985
+  },
+  "n_documents": 25000,
+  "n_halves": 50000,
+  "task_id": "split_pes2o"
+}

@@ -1,0 +1,74 @@
+{
+  "baselines": {
+    "char_ngram_tfidf_logistic": {
+      "config": {
+        "C": 1.0,
+        "analyzer": "char",
+        "max_features": 100000,
+        "max_iter": 2000,
+        "min_df": 2,
+        "ngram_range": [
+          3,
+          5
+        ],
+        "train_subsample": 50000,
+        "train_subsample_strategy": "stratified"
+      },
+      "metrics": {
+        "n_test": 49556,
+        "n_train": 49999,
+        "n_validation": 49391,
+        "test_accuracy": 0.9832714504802648,
+        "test_macro_f1": 0.9833257788499175,
+        "validation_accuracy": 0.9818995363527768,
+        "validation_macro_f1": 0.9821556976612795
+      }
+    },
+    "fasttext": {
+      "config": {
+        "bucket": 500000,
+        "epoch": 8,
+        "loss": "softmax",
+        "lr": 1.0,
+        "minCount": 5,
+        "seed": 42,
+        "thread": 1,
+        "wordNgrams": 2
+      },
+      "metrics": {
+        "n_test": 49556,
+        "n_train": 401049,
+        "n_validation": 49391,
+        "test_accuracy": 0.9537291145370893,
+        "test_macro_f1": 0.9541561090342177,
+        "validation_accuracy": 0.9525217144823955,
+        "validation_macro_f1": 0.9523799548644337
+      }
+    },
+    "word_tfidf_logistic": {
+      "config": {
+        "alpha": 2.4934608987929158e-06,
+        "analyzer": "word",
+        "loss": "log_loss",
+        "max_features": 100000,
+        "max_iter": 40,
+        "min_df": 2,
+        "n_iter_no_change": 5,
+        "ngram_range": [
+          1,
+          2
+        ]
+      },
+      "metrics": {
+        "n_test": 49556,
+        "n_train": 401049,
+        "n_validation": 49391,
+        "test_accuracy": 0.9822624909193639,
+        "test_macro_f1": 0.9824004355706849,
+        "validation_accuracy": 0.9813528780547063,
+        "validation_macro_f1": 0.9815485997948118
+      }
+    }
+  },
+  "task_id": "language_id"
+}

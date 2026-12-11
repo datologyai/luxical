@@ -1,0 +1,18 @@
+{
+  "baseline": "char_ngram_cosine",
+  "metrics": {
+    "error_rate@1": 0.66418,
+    "error_rate@10": 0.52142,
+    "error_rate@100": 0.41269999999999996,
+    "error_rate@1000": 0.3077,
+    "error_rate@10000": 0.14268000000000003,
+    "recall@1": 0.33582,
+    "recall@10": 0.47858,
+    "recall@100": 0.5873,
+    "recall@1000": 0.6923,
+    "recall@10000": 0.85732
+  },
+  "n_documents": 25000,
+  "n_halves": 50000,
+  "task_id": "split_fineweb2_por-latn"
+}

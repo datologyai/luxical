@@ -8,19 +8,18 @@ from tqdm.auto import tqdm
 from tqdm.contrib.logging import logging_redirect_tqdm
 from uniplot import plot
 
-from luxical.csr_matrix_utils import csr_matrix_to_torch
-from luxical.embedder import initialize_embedder_from_ngram_summary
+from luxical.builders import VocabularySelectionConfig, build_model_from_ngram_summary
+from luxical.checkpoints import save_model
+from luxical.dataset_abstractions import ManyParquetFileDataset
 from luxical.misc_utils import find_project_root
-from luxical.ngrams import SpaceSavingNgramSummary
-from luxical.sparse_to_dense_neural_nets import SparseToDenseEmbedder
+from luxical.ngrams import NgramSummary
 from luxical.tokenization import load_arrow_tokenizer_from_pretrained
 from luxical.training import (
-    ManyParquetFileDataset,
     contrastive_distillation_loss,
-    dataloader,
     equal_beta_adamw,
     wsd_lr_schedule,
 )
+from projects.luxical_one.dataloading import dataloader
 
 # Configure logging.
 logger = logging.getLogger(__name__)
@@ -59,9 +58,9 @@ def main(
     learning_rate: float = 1e-2,
     warmup_fraction: float = 0.05,
     decay_fraction: float = 0.1,
-    sparse_to_dense_embedder_dims: tuple[int, ...] = (96, 3072, 3072, 192),
+    dense_projection_dims: tuple[int, ...] = (96, 3072, 3072, 192),
     min_ngram_count_multiple: float = 8.0,
-    out_file_name: str = "luxical_one.npz",
+    out_file_name: str = "luxical_one",
 ):
     # Create record batch iterators from these parquet directories.
     logger.info(
@@ -85,25 +84,25 @@ def main(
     if text_dataset.row_counts != emb_dataset.row_counts:
         raise ValueError("Mismatch in texts and embeddings")
 
-    # Initialize the embedder.
+    # Initialize the model.
     logger.info(f"Loading ngram summary from {NGRAM_SUMMARY_FILEPATH}")
-    ngram_summary = SpaceSavingNgramSummary.load_npz(NGRAM_SUMMARY_FILEPATH)
+    ngram_summary = NgramSummary.load_npz(NGRAM_SUMMARY_FILEPATH)
     logger.info(f"Loading tokenizer {TOKENIZER_ID}")
     tokenizer = load_arrow_tokenizer_from_pretrained(TOKENIZER_ID)
-    embedder = initialize_embedder_from_ngram_summary(
+    model = build_model_from_ngram_summary(
         ngram_summary=ngram_summary,
         tokenizer=tokenizer,
-        sparse_to_dense_embedder_dims=sparse_to_dense_embedder_dims,
-        min_ngram_count_multiple=min_ngram_count_multiple,
+        embedding_dim=dense_projection_dims[0],
+        mlp_dims=dense_projection_dims[1:],
+        vocab_selection_config=VocabularySelectionConfig(
+            min_ngram_count=max(1, int(min_ngram_count_multiple)),
+        ),
     )
     del ngram_summary  # Get back RAM by un-loading the ngram summary.
 
-    # Create the trainable torch embedder.
-    bow_to_dense_torch = embedder.bow_to_dense_embedder.to_torch()
-
     # Create a single-beta AdamW optimizer for the net.
     optimizer = equal_beta_adamw(
-        params=bow_to_dense_torch.parameters(),
+        params=model.dense_projector.parameters(),
         lr=learning_rate,
         weight_decay=0.0,
     )
@@ -145,13 +144,13 @@ def main(
                     param_group["lr"] = current_lr
                 timing_dict = {}
                 with time_lines(timing_dict, "text to tokens"):
-                    tokens = embedder.tokenize(text_batch)
-                with time_lines(timing_dict, "tokens to BoW"):
-                    bow = embedder.bow_from_tokens(tokens)
-                with time_lines(timing_dict, "BoW to TF-IDF"):
-                    tfidf_torch = csr_matrix_to_torch(embedder.tfidf_from_bow(bow))
+                    tokens = model.tokenize(text_batch)
+                with time_lines(timing_dict, "lexical featurize"):
+                    lexical_features = model.lexical_featurize(tokens)
+                    sharded_features = model.shard_lexical_features(lexical_features)
+                    sharded_features = sharded_features.to(model.dense_projector.device)
                 with time_lines(timing_dict, "forward pass"):
-                    student_emb_batch = bow_to_dense_torch(tfidf_torch)
+                    student_emb_batch = model.project_sparse_to_dense(sharded_features)
                 with time_lines(timing_dict, "contrastive loss"):
                     loss = contrastive_distillation_loss(
                         student_embedding_batch=student_emb_batch,
@@ -203,11 +202,9 @@ def main(
     )
 
     # Save the results.
-    new_embedder = SparseToDenseEmbedder.from_torch(bow_to_dense_torch)
-    embedder = embedder.replace_sparse_to_dense_embedder(new_embedder)
     out_file_path = DATA_DIR / out_file_name
-    logger.info(f"Saving trained embedder to {out_file_path}")
-    embedder.save(path=out_file_path)
+    logger.info(f"Saving trained Luxical model to {out_file_path}")
+    save_model(model, out_file_path)
 
 
 if __name__ == "__main__":

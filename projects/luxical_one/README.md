@@ -4,7 +4,7 @@ Luxical One is the first non-prototype Luxical embedding model. It distills Arct
 
 ## Training Data
 
-The training data consists of a subsample of Fineweb consisting of about 50 million documents (~35 billion tokens). The data was saved to parquet format with `id` and `text` columns. In step 1, we embed all of these documents using the [Arctic Embed 2.0 M](huggingface.co/Snowflake/snowflake-arctic-embed-m-v2.0) model. To minimize storage consumption, we use 256-dimensional MRL truncation and uint8 quantization.
+The training data consists of a subsample of Fineweb consisting of about 50 million documents (~35 billion tokens). The data was saved to parquet format with `id` and `text` columns. In step 1, we embed all of these documents using the [Arctic Embed 2.0 M](https://huggingface.co/Snowflake/snowflake-arctic-embed-m-v2.0) model. To minimize storage consumption, we use 256-dimensional MRL truncation and uint8 quantization.
 
 ## Tokenization And Ngrams
 
@@ -16,7 +16,8 @@ As step 2, we apply an implementation of the Space-Saving Summary algorithm (see
 
 ## Training
 
-In step 3, we train the embedder portion of the Luxical model for three epochs through our training data. We use a large batch size and high loss temperature scaling. We use the Adam optimizer and a  warmup-stable-decay learning rate schedule.
+In step 3, we train the embedder portion of the Luxical model for three epochs through our training data. We use a large batch size and high loss temperature scaling. We use the Adam optimizer and a warmup-stable-decay learning rate schedule.
+
 ## Evaluation
 
 The core evaluation is performed in `eval_on_fineweb_edu.ipynb` as a reproduction of the Fineweb EDU classifier (i.e. fitting the [HuggingFaceFW/fineweb-edu-llama3-annotations](https://huggingface.co/datasets/HuggingFaceFW/fineweb-edu-llama3-annotations) supervised classification dataset). For simplicity, we binarize the 5-class classification objective (scores of 1, 2, and 3 are negative, 4 and 5 are positive). Since only the training data annotations were released, we split off our own stratified 10% hold-out test set for this evaluation.
@@ -32,7 +33,7 @@ Given the comparable speed and potential for improved quality, Luxical One repre
 ## Ideas for Luxical Two
 
 - Move to a multilingual corpus with math and code and distill a multilingual teacher model that also handles math and code
-- Experiment with different tokenizations approaches and different ngram configurations
+- Experiment with different tokenization approaches and different ngram configurations
 - Experiment with even smaller embedding sizes
 - Experiment with a deeper model, residual connections, and other architectural variations
 - Try skip-grams or other fast lexical featurization methods

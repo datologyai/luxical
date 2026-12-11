@@ -1,0 +1,110 @@
+{
+  "dataset": {
+    "repo": "HuggingFaceFW/fineweb",
+    "config": "sample-10BT",
+    "split": "train",
+    "revision": "9bb295ddab0e05d785b879661af7260fed5140fc",
+    "document_count": 100000,
+    "utf8_byte_count": 309203678
+  },
+  "machine": "Apple M4 Max",
+  "add_special_tokens": false,
+  "arrow_tokenize": "2.0.0",
+  "baseline_arrow_tokenize": "1.0.2",
+  "models": {
+    "bert-base-uncased": {
+      "repo": "google-bert/bert-base-uncased",
+      "single_thread": {
+        "measured": {
+          "repeats": 1,
+          "token_count": 67612746,
+          "median_elapsed_seconds": 8.046610374934971,
+          "tokens_per_sec": 8402636.992417619,
+          "elapsed_seconds": [
+            8.046610374934971
+          ]
+        },
+        "baseline": {
+          "repeats": 1,
+          "token_count": 67612746,
+          "median_elapsed_seconds": 47.690780458040535,
+          "tokens_per_sec": 1417732.0092189994,
+          "elapsed_seconds": [
+            47.690780458040535
+          ]
+        },
+        "speedup": 5.926816166791963
+      },
+      "multi_thread": {
+        "measured": {
+          "repeats": 1,
+          "token_count": 67612746,
+          "median_elapsed_seconds": 0.6918848748318851,
+          "tokens_per_sec": 97722538.03991395,
+          "elapsed_seconds": [
+            0.6918848748318851
+          ]
+        },
+        "baseline": {
+          "repeats": 1,
+          "token_count": 67612746,
+          "median_elapsed_seconds": 5.459868625039235,
+          "tokens_per_sec": 12383584.778931221,
+          "elapsed_seconds": [
+            5.459868625039235
+          ]
+        },
+        "speedup": 7.891296404428379
+      },
+      "token_count": 67612746,
+      "ids_sha256": "b84c5cda818904ed79200364486bdf4e4c84b2817cd15703a85301e4bad1fa02"
+    },
+    "deepseek-v4": {
+      "repo": "deepseek-ai/DeepSeek-V4-Flash",
+      "single_thread": {
+        "measured": {
+          "repeats": 1,
+          "token_count": 67500777,
+          "median_elapsed_seconds": 1.0845986248459667,
+          "tokens_per_sec": 62235720.61930871,
+          "elapsed_seconds": [
+            1.0845986248459667
+          ]
+        },
+        "baseline": {
+          "repeats": 1,
+          "token_count": 67500777,
+          "median_elapsed_seconds": 64.34639941691421,
+          "tokens_per_sec": 1049021.8195838418,
+          "elapsed_seconds": [
+            64.34639941691421
+          ]
+        },
+        "speedup": 59.327384290250784
+      },
+      "multi_thread": {
+        "measured": {
+          "repeats": 1,
+          "token_count": 67500777,
+          "median_elapsed_seconds": 0.14843274978920817,
+          "tokens_per_sec": 454756629.4895094,
+          "elapsed_seconds": [
+            0.14843274978920817
+          ]
+        },
+        "baseline": {
+          "repeats": 1,
+          "token_count": 67500777,
+          "median_elapsed_seconds": 30.60647341609001,
+          "tokens_per_sec": 2205441.1850178866,
+          "elapsed_seconds": [
+            30.60647341609001
+          ]
+        },
+        "speedup": 206.19757741842534
+      },
+      "token_count": 67500777,
+      "ids_sha256": "9e3c5370351169021bd4db1a079ae6f62bdf27b3e28b190a10ebe6180ace0000"
+    }
+  }
+}

@@ -24,14 +24,14 @@ class ArrowTokenizer:
         ...
 
     def tokenize(
-        self, texts: pa.StringArray, add_special_tokens: bool = False
+        self, texts: pa.StringArray, add_special_tokens: bool = True
     ) -> pa.LargeListArray:
         """
         Tokenizes a pyarrow StringArray of texts.
 
         Args:
             texts: A pyarrow.StringArray containing the texts to tokenize.
-            add_special_tokens: Whether to add special tokens. Defaults to False.
+            add_special_tokens: Whether to add special tokens. Defaults to True.
 
         Returns:
             A pyarrow.LargeListArray where each item is a list of token IDs (as uint32).

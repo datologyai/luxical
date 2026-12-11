@@ -1,0 +1,18 @@
+{
+  "baseline": "char_ngram_cosine",
+  "metrics": {
+    "error_rate@1": 0.7427,
+    "error_rate@10": 0.64992,
+    "error_rate@100": 0.5517000000000001,
+    "error_rate@1000": 0.3991,
+    "error_rate@10000": 0.12646000000000002,
+    "recall@1": 0.2573,
+    "recall@10": 0.35007999999999995,
+    "recall@100": 0.4482999999999999,
+    "recall@1000": 0.6009,
+    "recall@10000": 0.87354
+  },
+  "n_documents": 25000,
+  "n_halves": 50000,
+  "task_id": "split_fineweb2_jpn-jpan"
+}

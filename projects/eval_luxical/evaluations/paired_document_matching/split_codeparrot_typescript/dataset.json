@@ -1,0 +1,10 @@
+{
+  "files": {
+    "documents": "documents.parquet"
+  },
+  "repo_id": null,
+  "revision": null,
+  "source_license": "multiple-open-source",
+  "task_id": "split_codeparrot_typescript",
+  "task_type": "paired_document_matching"
+}

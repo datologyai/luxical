@@ -7,7 +7,7 @@ authors = [
 dynamic = ["version"]
 description = "Lexical dense embeddings. Fast like light (lux)."
 readme = "README.md"
-requires-python = ">=3.11,<3.14"
+requires-python = ">=3.11,<3.15"
 classifiers = [
     "Programming Language :: Python :: Implementation :: CPython",
     "Operating System :: MacOS",
@@ -18,7 +18,7 @@ classifiers = [
 license = "Apache-2.0"
 license-files = ["LICENSE"]
 dependencies = [
-    "arrow-tokenize",
+    "arrow-tokenize>=2.0.0",
     "numba>=0.61.2",
     "scipy>=1.15.3",
     "torch>=2.5.0",
@@ -26,6 +26,8 @@ dependencies = [
     "uniplot>=0.21.2",
     "s3fs>=2024.9.0",
     "fsspec>=2024.9.0",
+    "safetensors>=0.5.3",
+    "huggingface_hub>=0.34.0",
 ]
 
 [project.optional-dependencies]
@@ -42,9 +44,13 @@ path = "src/luxical/__about__.py"
 
 [tool.uv.sources]
 "arrow-tokenize" = { workspace = true }
+embeval = { workspace = true }
 
 [tool.uv.workspace]
-members = ["arrow_tokenize"]
+members = [
+    "arrow_tokenize",
+    "projects/eval_luxical",
+]
 
 [dependency-groups]
 dev = [
@@ -56,7 +62,6 @@ dev = [
 ]
 misc = [
     "datasets>=3.6.0",
-    "fasttext>=0.9.3",
     "matplotlib>=3.10.3",
     "scikit-learn>=1.7.0",
     "scipy>=1.15.3",
@@ -64,17 +69,27 @@ misc = [
     "transformers[torch]>=4.51.3",
     "ipywidgets>=8.1.7",
     "jupyterlab>=4.4.3",
+    "embeval",
 ]
 
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+
+# All intended coverage except embeval (separate: projects/eval_luxical) — that merge blows up typecheck time.
 [tool.pyright]
 enableTypeIgnoreComments = true
 typeCheckingMode = "standard"
 include = [
     "src",
     "tests",
+    "projects/luxical_one",
+    "projects/miscellaneous",
+    "projects/huggingface_integration",
 ]
 exclude = [
-    "projects",
+    "projects/eval_luxical",
+    "projects/huggingface_integration/luxical_hf_wrapper.py",
     "data",
     "build",
     "dist",
@@ -82,6 +97,8 @@ exclude = [
     "arrow_tokenize/target",
     "arrow_tokenize/dist",
 ]
+
+# embeval: `uv run pyright -p projects/eval_luxical/pyproject.toml` (merging that tree into root include is pathologically slow here).
 venvPath = "."
 venv = ".venv"
 reportMissingModuleSource = "none"

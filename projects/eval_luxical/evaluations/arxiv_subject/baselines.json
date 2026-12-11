@@ -1,0 +1,50 @@
+{
+  "baselines": {
+    "fasttext": {
+      "config": {
+        "bucket": 500000,
+        "epoch": 4,
+        "loss": "softmax",
+        "lr": 1.0,
+        "minCount": 5,
+        "seed": 42,
+        "thread": 1,
+        "wordNgrams": 2
+      },
+      "metrics": {
+        "n_test": 50000,
+        "n_train": 400000,
+        "n_validation": 50000,
+        "test_accuracy": 0.75764,
+        "test_macro_f1": 0.7401340443870966,
+        "validation_accuracy": 0.75568,
+        "validation_macro_f1": 0.7372971791444046
+      }
+    },
+    "tfidf_logistic": {
+      "config": {
+        "alpha": 2.5e-06,
+        "analyzer": "word",
+        "loss": "log_loss",
+        "max_features": 100000,
+        "max_iter": 40,
+        "min_df": 2,
+        "n_iter_no_change": 5,
+        "ngram_range": [
+          1,
+          2
+        ]
+      },
+      "metrics": {
+        "n_test": 50000,
+        "n_train": 400000,
+        "n_validation": 50000,
+        "test_accuracy": 0.77368,
+        "test_macro_f1": 0.7537769496597579,
+        "validation_accuracy": 0.77286,
+        "validation_macro_f1": 0.7524883825660711
+      }
+    }
+  },
+  "task_id": "arxiv_subject"
+}

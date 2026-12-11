@@ -1,12 +1,34 @@
 from __future__ import annotations
 
+import math
+
 import numpy as np
+import numpy.testing as npt
 import pyarrow as pa
+import scipy.sparse as sp
+import torch
 
 from luxical.misc_utils import (
+    csr_matrix_from_torch,
+    csr_matrix_to_torch,
+    l2_normalize,
+    normalize_inplace,
     numpy_ndarray_to_pyarrow_fixed_size_list_array,
     pyarrow_fixed_size_list_array_to_numpy_ndarray,
 )
+
+
+def _make_test_csr_matrix() -> sp.csr_matrix:
+    dense = np.array(
+        [
+            [0.5, 0.0, 1.0, 0.0, 0.0, 0.2],
+            [0.0, 1.5, 0.0, 0.0, 0.7, 0.0],
+            [0.3, 0.0, 0.0, 2.0, 0.0, 0.0],
+            [0.0, 0.4, 0.0, 0.0, 1.2, 0.6],
+        ],
+        dtype=np.float32,
+    )
+    return sp.csr_matrix(dense)
 
 
 def test_numpy_to_pyarrow_roundtrip() -> None:
@@ -68,3 +90,66 @@ def test_numpy_to_pyarrow_roundtrip_different_dtypes() -> None:
 
         assert np.allclose(original, result), f"Failed for dtype {original.dtype}"
         assert original.shape == result.shape
+
+
+def test_roundtrip_csr_matrix_to_tensor() -> None:
+    csr_matrix = _make_test_csr_matrix()
+    bow_csr_tensor = csr_matrix_to_torch(csr_matrix).to(device=torch.device("cpu"))
+    roundtrip = csr_matrix_from_torch(bow_csr_tensor)
+    npt.assert_allclose(csr_matrix.data, roundtrip.data)
+    npt.assert_allclose(csr_matrix.indices, roundtrip.indices)
+    npt.assert_allclose(csr_matrix.indptr, roundtrip.indptr)
+
+
+def test_empty_arrow_fixed_size_list_to_numpy() -> None:
+    empty = numpy_ndarray_to_pyarrow_fixed_size_list_array(
+        np.empty((0, 16), dtype=np.float32)
+    )
+    assert pyarrow_fixed_size_list_array_to_numpy_ndarray(empty).shape == (0, 16)
+    assert pyarrow_fixed_size_list_array_to_numpy_ndarray(
+        pa.chunked_array([empty])
+    ).shape == (0, 16)
+
+
+def test_l2_normalize_maps_zero_norm_to_uniform_unit_vector() -> None:
+    tensor = torch.tensor(
+        [[3.0, 4.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0], [1e-20, 0.0, 0.0, 0.0]],
+        dtype=torch.float32,
+        requires_grad=True,
+    )
+    normalized = l2_normalize(tensor, dim=-1)
+    expected = torch.tensor(
+        [
+            [0.6, 0.8, 0.0, 0.0],
+            [0.5, 0.5, 0.5, 0.5],
+            [0.5, 0.5, 0.5, 0.5],
+        ],
+        dtype=torch.float32,
+    )
+    torch.testing.assert_close(normalized, expected)
+    torch.testing.assert_close(
+        torch.linalg.vector_norm(normalized, dim=-1), torch.ones(3)
+    )
+
+    weights = torch.arange(1, 13, dtype=torch.float32).view(3, 4)
+    (normalized * weights).sum().backward()
+    assert tensor.grad is not None
+    assert torch.isfinite(tensor.grad).all()
+    torch.testing.assert_close(tensor.grad[1], torch.zeros(4))
+    torch.testing.assert_close(tensor.grad[2], torch.zeros(4))
+
+
+def test_normalize_inplace_maps_zero_rows_to_uniform_unit_vector() -> None:
+    matrix = np.array(
+        [[3.0, 4.0, 0.0], [0.0, 0.0, 0.0]],
+        dtype=np.float32,
+    )
+    assert normalize_inplace(matrix) == 1
+    uniform = np.float32(1.0 / math.sqrt(3))
+    npt.assert_allclose(
+        matrix,
+        np.array([[0.6, 0.8, 0.0], [uniform, uniform, uniform]], dtype=np.float32),
+        rtol=1e-6,
+        atol=1e-6,
+    )
+    npt.assert_allclose(np.linalg.norm(matrix, axis=1), np.ones(2), atol=1e-6)

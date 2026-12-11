@@ -1,0 +1,12 @@
+{
+  "files": {
+    "test": "test.parquet",
+    "train": "train.parquet",
+    "validation": "validation.parquet"
+  },
+  "repo_id": null,
+  "revision": null,
+  "source_license": "CC BY-SA 3.0",
+  "task_id": "stackoverflow_tags",
+  "task_type": "multilabel_classification"
+}

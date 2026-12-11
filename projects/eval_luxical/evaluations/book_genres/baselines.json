@@ -1,0 +1,54 @@
+{
+  "baselines": {
+    "fasttext": {
+      "config": {
+        "bucket": 500000,
+        "epoch": 32,
+        "loss": "ova",
+        "lr": 1.0,
+        "minCount": 5,
+        "seed": 42,
+        "thread": 1,
+        "wordNgrams": 2
+      },
+      "metrics": {
+        "decision_threshold": 0.06,
+        "n_test": 1809,
+        "n_train": 5394,
+        "n_validation": 1767,
+        "test_macro_f1": 0.5616627575044514,
+        "test_micro_f1": 0.6411249820634237,
+        "test_precision_at_3": 0.46858301087156806,
+        "validation_macro_f1": 0.5834940267937979,
+        "validation_micro_f1": 0.6489873233279907,
+        "validation_precision_at_3": 0.48122995661195994
+      }
+    },
+    "tfidf_logistic_ovr": {
+      "config": {
+        "C": 1.0,
+        "analyzer": "word",
+        "max_features": 100000,
+        "max_iter": 2000,
+        "min_df": 2,
+        "ngram_range": [
+          1,
+          2
+        ]
+      },
+      "metrics": {
+        "decision_threshold": 0.26,
+        "n_test": 1809,
+        "n_train": 5394,
+        "n_validation": 1767,
+        "test_macro_f1": 0.47928302642570075,
+        "test_micro_f1": 0.6325117695929106,
+        "test_precision_at_3": 0.46784595540814444,
+        "validation_macro_f1": 0.5084238178288717,
+        "validation_micro_f1": 0.6470340765671014,
+        "validation_precision_at_3": 0.4808526693076778
+      }
+    }
+  },
+  "task_id": "book_genres"
+}

@@ -1,0 +1,54 @@
+{
+  "baselines": {
+    "fasttext": {
+      "config": {
+        "bucket": 500000,
+        "epoch": 4,
+        "loss": "ova",
+        "lr": 1.0,
+        "minCount": 5,
+        "seed": 42,
+        "thread": 1,
+        "wordNgrams": 2
+      },
+      "metrics": {
+        "decision_threshold": 0.25,
+        "n_test": 50000,
+        "n_train": 400000,
+        "n_validation": 50000,
+        "test_macro_f1": 0.5457875440722336,
+        "test_micro_f1": 0.6460280303892045,
+        "test_precision_at_3": 0.43272,
+        "validation_macro_f1": 0.5446278683566134,
+        "validation_micro_f1": 0.6435571121852922,
+        "validation_precision_at_3": 0.43112666666666666
+      }
+    },
+    "tfidf_logistic_ovr": {
+      "config": {
+        "C": 1.0,
+        "analyzer": "word",
+        "max_features": 100000,
+        "max_iter": 2000,
+        "min_df": 2,
+        "ngram_range": [
+          1,
+          2
+        ]
+      },
+      "metrics": {
+        "decision_threshold": 0.19,
+        "n_test": 50000,
+        "n_train": 400000,
+        "n_validation": 50000,
+        "test_macro_f1": 0.5463557421046721,
+        "test_micro_f1": 0.6537862006727377,
+        "test_precision_at_3": 0.4327333333333333,
+        "validation_macro_f1": 0.5446050785809807,
+        "validation_micro_f1": 0.6536944857456849,
+        "validation_precision_at_3": 0.43224
+      }
+    }
+  },
+  "task_id": "stackoverflow_tags"
+}

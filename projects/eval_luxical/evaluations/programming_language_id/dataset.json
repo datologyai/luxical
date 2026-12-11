@@ -1,0 +1,12 @@
+{
+  "files": {
+    "test": "test.parquet",
+    "train": "train.parquet",
+    "validation": "validation.parquet"
+  },
+  "repo_id": null,
+  "revision": null,
+  "source_license": "Multiple open-source licenses (see per-file license field)",
+  "task_id": "programming_language_id",
+  "task_type": "multiclass_classification"
+}

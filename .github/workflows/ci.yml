@@ -2,16 +2,16 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [ main ]
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
+    types: [ opened, synchronize, reopened, ready_for_review ]
 
 jobs:
   test:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        python-version: ["3.11", "3.12", "3.13"]
+        python-version: [ "3.11", "3.12", "3.13", "3.14" ]
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -21,10 +21,9 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
 
-      - name: Install Rust toolchain (apt)
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends rustc cargo
+      - name: Install Rust toolchain (rustup)
+        # tokenizers v1 depends on crates that need Rust >= 1.89, newer than the apt package.
+        run: rustup toolchain install stable --profile minimal
 
       - name: Set up uv
         uses: astral-sh/setup-uv@v6
@@ -42,5 +41,19 @@ jobs:
       - name: Lint, format, typecheck
         run: just lint
 
-      - name: Run tests
-        run: uv run pytest -q
+      - name: Run root tests
+        run: uv run pytest tests -q
+
+      - name: Run Hugging Face integration tests
+        run: uv run pytest projects/huggingface_integration/tests -q
+
+      - name: Sync dependencies (embeval)
+        working-directory: projects/eval_luxical
+        # pytrec-eval==0.5 builds trec_eval 9.0.8 (K&R C), which fails under GCC 15's C23 default on ubuntu-26.04.
+        env:
+          CFLAGS: "-std=gnu17 -Wno-incompatible-pointer-types"
+        run: uv sync --extra dev
+
+      - name: Run embeval tests
+        working-directory: projects/eval_luxical
+        run: uv run pytest tests -q

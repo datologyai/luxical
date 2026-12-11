@@ -1,0 +1,10 @@
+{
+  "files": {
+    "documents": "documents.parquet"
+  },
+  "repo_id": null,
+  "revision": null,
+  "source_license": "odc-by",
+  "task_id": "split_fineweb2_hin-deva",
+  "task_type": "paired_document_matching"
+}

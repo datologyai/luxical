@@ -20,7 +20,7 @@ import torch
 from tqdm.auto import tqdm
 from tqdm.contrib.logging import logging_redirect_tqdm
 
-from luxical.teacher_embedder import EmbedderArctic2M
+from projects.luxical_one.teacher_embedder import EmbedderArctic2M
 
 logger = logging.getLogger(__name__)
 
