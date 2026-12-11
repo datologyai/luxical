@@ -62,7 +62,30 @@ class NativeFeaturizer:
         tier_specs: Sequence[TierSpecTuple],
     ) -> ShardedCsrTuple: ...
 
+class NativeSpaceSavingSummary:
+    def __init__(
+        self,
+        max_ngram_length: int,
+        num_top_items: int,
+        num_shards: int = 1,
+    ) -> None: ...
+    def update_batch(
+        self,
+        flat_tokens: NDArray[np.uint32],
+        doc_offsets: NDArray[np.int64],
+        sampled_flat_indices: NDArray[np.int64] | None = None,
+        sampled_offsets: NDArray[np.int64] | None = None,
+    ) -> None: ...
+    def finish(
+        self,
+    ) -> tuple[NDArray[np.uint32], NDArray[np.int64], int, int]: ...
+
 def hash_ngrams(ngrams: NDArray[np.uint32]) -> NDArray[np.int64]: ...
+def merge_ngram_summaries(
+    ngrams_list: Sequence[NDArray[np.uint32]],
+    counts_list: Sequence[NDArray[np.int64]],
+    num_top_items: int,
+) -> tuple[NDArray[np.uint32], NDArray[np.int64], int]: ...
 def shard_csr_tiers(
     indptr: NDArray[np.int64],
     indices: NDArray[np.int64],

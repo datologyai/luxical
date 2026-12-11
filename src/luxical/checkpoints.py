@@ -4,7 +4,6 @@ from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, TypeVar
 
 import fsspec
 import numpy as np
@@ -37,9 +36,6 @@ EMBEDDING_TIER_SPECS_KEY = "embedding_tier_specs"
 EMBEDDING_TIER_WEIGHT_PREFIX = "embedding_tier_weight"
 NUM_MLP_LAYERS_KEY = "num_mlp_layers"
 MLP_LAYER_PREFIX = "mlp_layer"
-
-T_IntDictKey = TypeVar("T_IntDictKey", np.int32, np.int64)
-T_IntDictValue = TypeVar("T_IntDictValue", np.int32, np.int64, np.uint32)
 
 
 @dataclass(frozen=True)
@@ -377,60 +373,3 @@ def _dense_layers_as_numpy(network: SparseToDenseNetwork) -> list[NDArray[np.flo
         .numpy()
         for layer in logical_layers
     ]
-
-
-_NUMBA_UNPACK_DICT: Any = None
-_NUMBA_PACK_DICT: Any = None
-
-
-def unpack_integer_dict(
-    integer_dict: Any,
-) -> tuple[NDArray[Any], NDArray[Any]]:
-    global _NUMBA_UNPACK_DICT
-    import numba
-
-    key_dtype = numba.np.numpy_support.as_dtype(integer_dict._numba_type_.key_type)  # type: ignore[attr-defined]
-    value_dtype = numba.np.numpy_support.as_dtype(integer_dict._numba_type_.value_type)  # type: ignore[attr-defined]
-    keys = np.empty(len(integer_dict), dtype=key_dtype)
-    values = np.empty(len(integer_dict), dtype=value_dtype)
-
-    if _NUMBA_UNPACK_DICT is None:
-
-        @numba.njit
-        def _unpack(d: Any, ks: NDArray[Any], vs: NDArray[Any]) -> None:
-            for index, (key, value) in enumerate(d.items()):
-                ks[index] = key
-                vs[index] = value
-
-        _NUMBA_UNPACK_DICT = _unpack
-
-    _NUMBA_UNPACK_DICT(integer_dict, keys, values)
-    return keys, values
-
-
-def pack_integer_dict(
-    keys: NDArray[T_IntDictKey], values: NDArray[T_IntDictValue]
-) -> Any:
-    global _NUMBA_PACK_DICT
-    import numba
-    from numba.typed import Dict as NumbaTypedDict
-
-    if len(keys) != len(values):
-        raise ValueError("Keys and values must have matching lengths.")
-    integer_dict = NumbaTypedDict.empty(
-        key_type=numba.from_dtype(keys.dtype),
-        value_type=numba.from_dtype(values.dtype),
-        n_keys=len(keys),
-    )
-
-    if _NUMBA_PACK_DICT is None:
-
-        @numba.njit
-        def _pack(d: Any, ks: NDArray[Any], vs: NDArray[Any]) -> None:
-            for key, value in zip(ks, vs):
-                d[key] = value
-
-        _NUMBA_PACK_DICT = _pack
-
-    _NUMBA_PACK_DICT(integer_dict, keys, values)
-    return integer_dict

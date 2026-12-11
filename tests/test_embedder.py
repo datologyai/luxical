@@ -2,10 +2,8 @@ from __future__ import annotations
 
 import uuid
 
-import numba
 import numpy as np
 import pytest
-from numba.typed import Dict as NumbaTypedDict
 
 from luxical.builders import (
     DEFAULT_EMBEDDING_INIT_NORM,
@@ -21,11 +19,9 @@ from luxical.checkpoints import (
     load_model,
     model_from_weight_state_dict,
     model_to_tensor_state_dict,
-    pack_integer_dict,
     save_checkpoint_snapshot,
     save_model,
     snapshot_model,
-    unpack_integer_dict,
 )
 from luxical.lexical_features import LexicalFeatureExtractor
 from luxical.ngrams import NgramSummary
@@ -36,16 +32,6 @@ from tests.testing_utils import (
     create_test_model,
     write_legacy_npz_fixture,
 )
-
-
-def test_numba_dict_serialization() -> None:
-    d = NumbaTypedDict.empty(numba.types.int64, numba.types.uint32)
-    d[12345] = np.uint32(100)
-    d[67890] = np.uint32(200)
-    d[123] = np.uint32(50)
-    keys, values = unpack_integer_dict(d)
-    reconstructed_d = pack_integer_dict(keys, values)
-    assert reconstructed_d == d
 
 
 def test_tfidf_computation() -> None:

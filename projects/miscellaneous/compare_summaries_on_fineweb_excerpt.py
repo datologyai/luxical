@@ -13,7 +13,6 @@ from tqdm.contrib.logging import logging_redirect_tqdm
 
 from luxical.ngrams import (
     NgramSummary,
-    capacity_limited_ngram_summary,
     space_saving_ngram_summary,
 )
 from luxical.tokenization import ArrowTokenizer, load_arrow_tokenizer_from_pretrained
@@ -29,10 +28,8 @@ MAX_UNIQUE_NGRAMS = 400_000_000
 PARQUET_BATCH_SIZE = 1024
 ROW_COUNT_WORKERS = 8
 MAX_NGRAMS_PER_DOCUMENT: int | None = None
-CONTINUE_AFTER_CAPACITY = False
 RANDOM_SEED: int | None = None
 SAMPLED_MAX_NGRAMS_PER_DOCUMENT = 300
-SAMPLED_CONTINUE_AFTER_CAPACITY = False
 WARMUP_VOCAB_CAP = 128
 
 
@@ -137,14 +134,6 @@ def warm_up_summarizers() -> None:
         warmup_docs,
         max_ngram_length=NGRAM_SIZE,
         num_top_items=WARMUP_VOCAB_CAP,
-    )
-    capacity_limited_ngram_summary(
-        warmup_docs,
-        max_ngram_length=NGRAM_SIZE,
-        max_unique_ngrams=WARMUP_VOCAB_CAP,
-        max_ngrams_per_document=MAX_NGRAMS_PER_DOCUMENT,
-        continue_after_capacity=CONTINUE_AFTER_CAPACITY,
-        random_seed=RANDOM_SEED,
     )
 
 
@@ -271,8 +260,7 @@ def main() -> None:
     logger.info(
         f"Benchmarking on {effective_doc_limit:,d} documents from {DATASET_DIR} "
         f"with ngram_size={NGRAM_SIZE}, vocab_cap={MAX_UNIQUE_NGRAMS:,d}, "
-        f"max_ngrams_per_document={MAX_NGRAMS_PER_DOCUMENT}, "
-        f"continue_after_capacity={CONTINUE_AFTER_CAPACITY}."
+        f"max_ngrams_per_document={MAX_NGRAMS_PER_DOCUMENT}."
     )
 
     arrow_tokenizer = load_arrow_tokenizer_from_pretrained(TOKENIZER_ID)
@@ -287,25 +275,13 @@ def main() -> None:
     log_streaming_benchmark_result(streaming_result)
 
     results = [
-        # run_benchmark(
-        #     name="space_saving",
-        #     summarize=lambda docs: space_saving_ngram_summary(
-        #         docs,
-        #         max_ngram_length=NGRAM_SIZE,
-        #         num_top_items=MAX_UNIQUE_NGRAMS,
-        #     ),
-        #     arrow_tokenizer=arrow_tokenizer,
-        #     in_paths=in_paths,
-        #     max_docs=effective_doc_limit,
-        # ),
         run_benchmark(
-            name="capacity_limited",
-            summarize=lambda docs: capacity_limited_ngram_summary(
+            name="space_saving",
+            summarize=lambda docs: space_saving_ngram_summary(
                 docs,
                 max_ngram_length=NGRAM_SIZE,
-                max_unique_ngrams=MAX_UNIQUE_NGRAMS,
+                num_top_items=MAX_UNIQUE_NGRAMS,
                 max_ngrams_per_document=MAX_NGRAMS_PER_DOCUMENT,
-                continue_after_capacity=CONTINUE_AFTER_CAPACITY,
                 random_seed=RANDOM_SEED,
             ),
             arrow_tokenizer=arrow_tokenizer,
@@ -313,13 +289,12 @@ def main() -> None:
             max_docs=effective_doc_limit,
         ),
         run_benchmark(
-            name="capacity_limited_sampled_continue",
-            summarize=lambda docs: capacity_limited_ngram_summary(
+            name="space_saving_sampled",
+            summarize=lambda docs: space_saving_ngram_summary(
                 docs,
                 max_ngram_length=NGRAM_SIZE,
-                max_unique_ngrams=MAX_UNIQUE_NGRAMS,
+                num_top_items=MAX_UNIQUE_NGRAMS,
                 max_ngrams_per_document=SAMPLED_MAX_NGRAMS_PER_DOCUMENT,
-                continue_after_capacity=SAMPLED_CONTINUE_AFTER_CAPACITY,
                 random_seed=RANDOM_SEED,
             ),
             arrow_tokenizer=arrow_tokenizer,

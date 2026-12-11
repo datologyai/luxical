@@ -374,8 +374,7 @@ When running inside **Docker or Kubernetes on a slice of a larger host** (e.g., 
 Rather than mutating global runtime state behind other libraries' backs, Luxical honors the standard environment variables of its underlying runtimes (set before starting Python):
 
 ```shell
-export RAYON_NUM_THREADS=8   # Rust Rayon pool in luxical._native (tokenization, TF-IDF, shard_csr)
-export NUMBA_NUM_THREADS=8   # Numba parallel kernels (offline n-gram summaries in luxical.ngrams)
+export RAYON_NUM_THREADS=8   # Rust Rayon pool in luxical._native (tokenization, TF-IDF, shard_csr, n-gram summaries)
 export OMP_NUM_THREADS=8     # PyTorch CPU intra-op pool (EmbeddingBag / MLP on CPU) and PyArrow
 ```
 

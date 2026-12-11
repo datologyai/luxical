@@ -7,10 +7,11 @@ import numpy as np
 import pyarrow as pa
 import pytest
 import torch
+from numpy.typing import NDArray
 
 from luxical.builders import build_model_from_ngram_summary
 from luxical.model import LuxicalEmbeddingModel
-from luxical.ngrams import NgramSummary, fnv1a_hash_array_to_int64
+from luxical.ngrams import NgramSummary
 from luxical.sparse_to_dense import EmbeddingTierSpec
 from tests.testing_utils import create_test_arrow_tokenizer, create_test_model
 
@@ -75,7 +76,7 @@ def test_import_luxical_and_load_model_do_not_import_numba(tmp_path) -> None:
     save_model(model, ckpt_dir)
 
     script = (
-        "import sys, luxical; "
+        "import sys, luxical, luxical.ngrams; "
         f"m = luxical.load_model({str(ckpt_dir)!r}); "
         "out = m.batch_embed_texts(['luxical sparse runtime', '']); "
         "assert out.shape == (2, m.embedding_dim); "
@@ -90,7 +91,15 @@ def test_import_luxical_and_load_model_do_not_import_numba(tmp_path) -> None:
     assert proc.returncode == 0, proc.stderr
 
 
-def test_rust_hash_ngrams_matches_numba_fnv1a_bit_for_bit() -> None:
+def _reference_fnv1a_i64(row: NDArray[np.uint32]) -> int:
+    h = 14_695_981_039_346_656_037
+    mask = (1 << 64) - 1
+    for b in row.tobytes():
+        h = ((h ^ b) * 1_099_511_628_211) & mask
+    return h - (1 << 64) if h >= (1 << 63) else h
+
+
+def test_rust_hash_ngrams_matches_fnv1a_bit_for_bit() -> None:
     from luxical._native import hash_ngrams
 
     rng = np.random.default_rng(42)
@@ -99,10 +108,8 @@ def test_rust_hash_ngrams_matches_numba_fnv1a_bit_for_bit() -> None:
     ngrams[32:64, 1:] = np.uint32(0xFFFFFFFF)
 
     rust_hashes = hash_ngrams(ngrams)
-    numba_hashes = np.array(
-        [fnv1a_hash_array_to_int64(row) for row in ngrams], dtype=np.int64
-    )
-    np.testing.assert_array_equal(rust_hashes, numba_hashes)
+    ref_hashes = np.array([_reference_fnv1a_i64(row) for row in ngrams], dtype=np.int64)
+    np.testing.assert_array_equal(rust_hashes, ref_hashes)
 
 
 @pytest.mark.parametrize("thermal", [False, True])

@@ -1,12 +1,16 @@
 mod kernels;
+mod summaries;
 mod tiers;
 mod tokenizer;
 mod vocab;
 
-use numpy::{PyArray1, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods};
+use numpy::{
+    PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods,
+};
 use pyo3::prelude::*;
 use pyo3::types::PyModule;
 
+use crate::summaries::SpaceSavingEngine;
 use crate::tiers::{validate_offsets, ShardedCsrBuffers, TierLayout};
 use crate::tokenizer::{ArrowTokenizer, TextBatch};
 use crate::vocab::{hash_ngrams_parallel, VocabTable};
@@ -274,12 +278,161 @@ fn shard_csr_tiers<'py>(
     Ok(sharded_buffers_to_py(py, buf))
 }
 
+type SpaceSavingFinishPy<'py> = (
+    Bound<'py, PyArray2<u32>>,
+    Bound<'py, PyArray1<i64>>,
+    u64,
+    u64,
+);
+
+type MergedSummaryPy<'py> = (Bound<'py, PyArray2<u32>>, Bound<'py, PyArray1<i64>>, u64);
+
+#[pyclass(module = "luxical._native")]
+pub struct NativeSpaceSavingSummary {
+    engine: SpaceSavingEngine,
+}
+
+#[pymethods]
+impl NativeSpaceSavingSummary {
+    #[new]
+    #[pyo3(signature = (max_ngram_length, num_top_items, num_shards=1))]
+    pub fn new(max_ngram_length: usize, num_top_items: usize, num_shards: usize) -> PyResult<Self> {
+        let engine = SpaceSavingEngine::new(max_ngram_length, num_top_items, num_shards)
+            .map_err(pyo3::exceptions::PyValueError::new_err)?;
+        Ok(Self { engine })
+    }
+
+    #[pyo3(signature = (flat_tokens, doc_offsets, sampled_flat_indices=None, sampled_offsets=None))]
+    pub fn update_batch(
+        &mut self,
+        py: Python<'_>,
+        flat_tokens: PyReadonlyArray1<'_, u32>,
+        doc_offsets: PyReadonlyArray1<'_, i64>,
+        sampled_flat_indices: Option<PyReadonlyArray1<'_, i64>>,
+        sampled_offsets: Option<PyReadonlyArray1<'_, i64>>,
+    ) -> PyResult<()> {
+        let tokens = flat_tokens.as_slice().map_err(|_| {
+            pyo3::exceptions::PyValueError::new_err("flat_tokens must be contiguous uint32.")
+        })?;
+        let offsets = doc_offsets.as_slice().map_err(|_| {
+            pyo3::exceptions::PyValueError::new_err("doc_offsets must be contiguous int64.")
+        })?;
+        validate_offsets(offsets, tokens.len(), "doc_offsets")
+            .map_err(pyo3::exceptions::PyValueError::new_err)?;
+
+        let sampled_slices = match (sampled_flat_indices.as_ref(), sampled_offsets.as_ref()) {
+            (None, None) => None,
+            (Some(s_idx), Some(s_off)) => {
+                let idx_s = s_idx.as_slice().map_err(|_| {
+                    pyo3::exceptions::PyValueError::new_err(
+                        "sampled_flat_indices must be contiguous int64.",
+                    )
+                })?;
+                let off_s = s_off.as_slice().map_err(|_| {
+                    pyo3::exceptions::PyValueError::new_err(
+                        "sampled_offsets must be contiguous int64.",
+                    )
+                })?;
+                validate_offsets(off_s, idx_s.len(), "sampled_offsets")
+                    .map_err(pyo3::exceptions::PyValueError::new_err)?;
+                if off_s.len() != offsets.len() {
+                    return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                        "sampled_offsets length ({}) != doc_offsets length ({}).",
+                        off_s.len(),
+                        offsets.len()
+                    )));
+                }
+                Some((idx_s, off_s))
+            }
+            _ => {
+                return Err(pyo3::exceptions::PyValueError::new_err(
+                    "sampled_flat_indices and sampled_offsets must both be provided or both None.",
+                ));
+            }
+        };
+
+        py.allow_threads(|| self.engine.update_batch(tokens, offsets, sampled_slices))
+            .map_err(pyo3::exceptions::PyValueError::new_err)
+    }
+
+    pub fn finish<'py>(&self, py: Python<'py>) -> PyResult<SpaceSavingFinishPy<'py>> {
+        let width = self.engine.max_ngram_length();
+        let (flat_ngs, counts, total_seen, collisions) = py.allow_threads(|| self.engine.finish());
+        let num_items = counts.len();
+        let ngs_2d = PyArray1::from_vec(py, flat_ngs)
+            .reshape([num_items, width])
+            .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
+        Ok((
+            ngs_2d,
+            PyArray1::from_vec(py, counts),
+            total_seen,
+            collisions,
+        ))
+    }
+}
+
+/// Merge multiple `(ngrams_2d_u32, counts_1d_i64)` summaries into the top `num_top_items`
+/// n-grams sorted in ascending count order.
+#[pyfunction]
+fn merge_ngram_summaries<'py>(
+    py: Python<'py>,
+    ngrams_list: Vec<PyReadonlyArray2<'_, u32>>,
+    counts_list: Vec<PyReadonlyArray1<'_, i64>>,
+    num_top_items: usize,
+) -> PyResult<MergedSummaryPy<'py>> {
+    if ngrams_list.is_empty() {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "ngrams_list must be non-empty.",
+        ));
+    }
+    if ngrams_list.len() != counts_list.len() {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "ngrams_list and counts_list must have the same length.",
+        ));
+    }
+    let width = ngrams_list[0].shape()[1];
+    let mut slices: Vec<(&[u32], &[i64])> = Vec::with_capacity(ngrams_list.len());
+    for (ngs, counts) in ngrams_list.iter().zip(counts_list.iter()) {
+        let shape = ngs.shape();
+        if shape[1] != width {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "All ngrams arrays must have the same width ({width}), got {}.",
+                shape[1]
+            )));
+        }
+        let ngs_s = ngs.as_slice().map_err(|_| {
+            pyo3::exceptions::PyValueError::new_err("ngrams must be C-contiguous 2D uint32.")
+        })?;
+        let counts_s = counts.as_slice().map_err(|_| {
+            pyo3::exceptions::PyValueError::new_err("counts must be contiguous 1D int64.")
+        })?;
+        if shape[0] != counts_s.len() {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "ngrams row count ({}) != counts length ({}).",
+                shape[0],
+                counts_s.len()
+            )));
+        }
+        slices.push((ngs_s, counts_s));
+    }
+
+    let (flat_ngs, out_counts, collisions) =
+        py.allow_threads(|| summaries::merge_ngram_summaries(&slices, width, num_top_items));
+    let num_items = out_counts.len();
+    let ngs_2d = PyArray1::from_vec(py, flat_ngs)
+        .reshape([num_items, width])
+        .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
+    Ok((ngs_2d, PyArray1::from_vec(py, out_counts), collisions))
+}
+
 #[pymodule]
 fn _native(_py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<ArrowTokenizer>()?;
     m.add_class::<NativeFeaturizer>()?;
+    m.add_class::<NativeSpaceSavingSummary>()?;
     m.add_function(wrap_pyfunction!(hash_ngrams, m)?)?;
     m.add_function(wrap_pyfunction!(shard_csr_tiers, m)?)?;
+    m.add_function(wrap_pyfunction!(merge_ngram_summaries, m)?)?;
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     Ok(())
 }

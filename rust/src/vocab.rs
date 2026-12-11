@@ -35,7 +35,7 @@ pub fn fnv1a_pad_empty(mut h: u64, remaining: usize) -> u64 {
 }
 
 /// Hash a 2D row-major array of `(num_ngrams, max_ngram_length)` `u32` tokens
-/// into `i64` keys matching `luxical.ngrams.fnv1a_hash_array_to_int64`.
+/// into little-endian 64-bit FNV-1a hashes viewed as signed `i64`.
 pub fn hash_ngrams_parallel(ngrams_flat: &[u32], num_rows: usize, width: usize) -> Vec<i64> {
     if num_rows == 0 {
         return Vec::new();

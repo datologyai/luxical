@@ -1712,7 +1712,6 @@ source = { editable = "." }
 dependencies = [
     { name = "fsspec" },
     { name = "huggingface-hub" },
-    { name = "numba" },
     { name = "pyarrow" },
     { name = "s3fs" },
     { name = "safetensors" },
@@ -1752,7 +1751,6 @@ misc = [
 requires-dist = [
     { name = "fsspec", specifier = ">=2024.9.0" },
     { name = "huggingface-hub", specifier = ">=0.34.0" },
-    { name = "numba", specifier = ">=0.61.2" },
     { name = "pyarrow", specifier = ">=20.0.0" },
     { name = "s3fs", specifier = ">=2024.9.0" },
     { name = "safetensors", specifier = ">=0.5.3" },
