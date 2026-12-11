@@ -1,6 +1,10 @@
 # Luxical — lexical dense embeddings
 
-![logo](./Luxical_logo.png)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./Luxical_logo_dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="./Luxical_logo.png">
+  <img alt="Luxical" src="./Luxical_logo.png">
+</picture>
 
 Fast lexical embeddings built on token counts, TF–IDF, and compact sparse‑to‑dense MLPs.
 
