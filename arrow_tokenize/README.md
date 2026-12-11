@@ -27,24 +27,26 @@ Luxical bundles in the `arrow-tokenize` Rust extension package, which exposes `A
 Key Python API functions:
 - `load_arrow_tokenizer_from_pretrained(tokenizer_id: str) -> ArrowTokenizer`
 - `load_arrow_tokenizer_from_file(tokenizer_file: Path | str) -> ArrowTokenizer`
-- `arrow_tokenize_texts(texts: list[str], arrow_tokenizer: ArrowTokenizer, *, batch_size=4096, add_special_tokens=False, progress_bar=True) -> pa.ChunkedArray`
+- `ArrowTokenizer.tokenize(texts: pa.StringArray, add_special_tokens: bool = True) -> pa.LargeListArray`
 
 Minimal example:
 
 ```python
-from luxical.tokenization import (
-    load_arrow_tokenizer_from_pretrained,
-    arrow_tokenize_texts,
-)
+import pyarrow as pa
+from luxical.tokenization import load_arrow_tokenizer_from_pretrained
 
 tok = load_arrow_tokenizer_from_pretrained("google-bert/bert-base-uncased")
-chunks = arrow_tokenize_texts([
-    "hello world",
-    "lexical embeddings are fast",
-], tok, batch_size=2, add_special_tokens=False, progress_bar=False)
+token_ids = tok.tokenize(
+    pa.array(["hello world", "lexical embeddings are fast"], type=pa.string()),
+    add_special_tokens=False,
+)
 ```
 
 ## Release Notes
+
+### v2.0.0 - 2026-12-14
+- Update to use `tokenizers` 1.0. For consistency with tokenizers 1.0, `tokenize` now defaults `add_special_tokens` to true. Expect 10-100x performance improvements.
+- Upgrade to `pyo3` 0.29 (`abi3-py311`) and `arrow` 60, shipping `cp311-abi3` wheels covering Python 3.11–3.14.
 
 ### v1.0.2 - 2025-11-24
 - Clarify supported Python versions in `pyproject.toml`

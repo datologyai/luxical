@@ -1,0 +1,12 @@
+{
+  "files": {
+    "test": "test.parquet",
+    "train": "train.parquet",
+    "validation": "validation.parquet"
+  },
+  "repo_id": null,
+  "revision": null,
+  "source_license": "odc-by",
+  "task_id": "fineweb_edu",
+  "task_type": "binary_classification"
+}

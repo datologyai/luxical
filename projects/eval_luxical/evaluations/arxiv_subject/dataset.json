@@ -1,0 +1,12 @@
+{
+  "files": {
+    "test": "test.parquet",
+    "train": "train.parquet",
+    "validation": "validation.parquet"
+  },
+  "repo_id": null,
+  "revision": null,
+  "source_license": "CC0 1.0 (metadata); per-paper abstract licenses",
+  "task_id": "arxiv_subject",
+  "task_type": "multiclass_classification"
+}

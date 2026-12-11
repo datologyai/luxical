@@ -1,0 +1,66 @@
+[project]
+name = "embeval"
+authors = [
+    { name = "Luke Merrick", email = "luke@datology.ai" },
+    { name = "DatologyAI Team" },
+]
+version = "0.4.0"
+description = "Embedding model evaluation package"
+readme = "README.md"
+license = "Apache-2.0"
+requires-python = ">=3.11,<3.15"
+dependencies = [
+    "luxical",
+    "numpy>=1.26",
+    "pandas>=2.0",
+    "tqdm>=4.65",
+    "blingfire2",
+    "numba>=0.61",
+    "pyarrow>=17",
+    "torch>=2.5",
+    "pydantic>=2.0",
+    "scikit-learn>=1.7",
+    "pytrec-eval>=0.5",
+]
+
+[project.optional-dependencies]
+# Dataset preparation under evaluations/ (not shipped in the wheel).
+tasks = [
+    "datasets>=4.4.1",
+    "huggingface-hub>=0.36.0",
+]
+dev = [
+    "pytest>=8.4",
+]
+fasttext = [
+    "fasttext-wheel>=0.9.2",
+]
+
+[tool.uv.sources]
+luxical = { workspace = true }
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "-q"
+log_cli = false
+log_file = ""
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+# Optional extras are not always installed.
+[tool.pyright]
+enableTypeIgnoreComments = true
+typeCheckingMode = "standard"
+reportMissingModuleSource = "none"
+reportMissingImports = "none"
+reportPrivateImportUsage = "none"
+reportOptionalSubscript = "warning"
+reportAttributeAccessIssue = "warning"
+venvPath = "../.."
+venv = ".venv"
+
+[tool.hatch.build.targets.wheel]
+packages = ["embeval"]

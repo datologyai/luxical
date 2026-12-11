@@ -1,0 +1,12 @@
+{
+  "files": {
+    "test": "test.parquet",
+    "train": "train.parquet",
+    "validation": "validation.parquet"
+  },
+  "repo_id": null,
+  "revision": null,
+  "source_license": "amazon-reviews-2023",
+  "task_id": "amazon_products",
+  "task_type": "multiclass_classification"
+}

@@ -1,0 +1,18 @@
+{
+  "baseline": "char_ngram_cosine",
+  "metrics": {
+    "error_rate@1": 0.75692,
+    "error_rate@10": 0.64852,
+    "error_rate@100": 0.54444,
+    "error_rate@1000": 0.42203999999999997,
+    "error_rate@10000": 0.22953999999999997,
+    "recall@1": 0.24307999999999996,
+    "recall@10": 0.35148,
+    "recall@100": 0.45555999999999996,
+    "recall@1000": 0.57796,
+    "recall@10000": 0.77046
+  },
+  "n_documents": 25000,
+  "n_halves": 50000,
+  "task_id": "split_wikipedia_en"
+}

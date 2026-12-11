@@ -1,0 +1,18 @@
+{
+  "baseline": "char_ngram_cosine",
+  "metrics": {
+    "error_rate@1": 0.76664,
+    "error_rate@10": 0.6829799999999999,
+    "error_rate@100": 0.60414,
+    "error_rate@1000": 0.5079,
+    "error_rate@10000": 0.26815999999999995,
+    "recall@1": 0.23336,
+    "recall@10": 0.3170200000000001,
+    "recall@100": 0.39586,
+    "recall@1000": 0.4921,
+    "recall@10000": 0.73184
+  },
+  "n_documents": 25000,
+  "n_halves": 50000,
+  "task_id": "split_codeparrot_csharp"
+}

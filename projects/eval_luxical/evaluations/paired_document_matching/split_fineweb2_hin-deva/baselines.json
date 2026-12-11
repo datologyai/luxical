@@ -1,0 +1,18 @@
+{
+  "baseline": "char_ngram_cosine",
+  "metrics": {
+    "error_rate@1": 0.5291,
+    "error_rate@10": 0.34662000000000004,
+    "error_rate@100": 0.22336,
+    "error_rate@1000": 0.12880000000000003,
+    "error_rate@10000": 0.040059999999999985,
+    "recall@1": 0.4709,
+    "recall@10": 0.65338,
+    "recall@100": 0.77664,
+    "recall@1000": 0.8712,
+    "recall@10000": 0.95994
+  },
+  "n_documents": 25000,
+  "n_halves": 50000,
+  "task_id": "split_fineweb2_hin-deva"
+}

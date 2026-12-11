@@ -1,0 +1,18 @@
+{
+  "baseline": "char_ngram_cosine",
+  "metrics": {
+    "error_rate@1": 0.6171599999999999,
+    "error_rate@10": 0.46630000000000005,
+    "error_rate@100": 0.36038000000000003,
+    "error_rate@1000": 0.25139999999999996,
+    "error_rate@10000": 0.12663999999999997,
+    "recall@1": 0.38284000000000007,
+    "recall@10": 0.5337,
+    "recall@100": 0.63962,
+    "recall@1000": 0.7486,
+    "recall@10000": 0.87336
+  },
+  "n_documents": 25000,
+  "n_halves": 50000,
+  "task_id": "split_fineweb2_rus-cyrl"
+}

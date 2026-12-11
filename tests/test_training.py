@@ -1,53 +1,20 @@
-from typing import Iterator
-
-import numpy as np
-import pyarrow as pa
+import pytest
 import torch
+import torch.nn.functional as F
 
+from luxical.thermal import ThermalEmbeddingLayout
 from luxical.training import (
-    arrow_streaming_shuffle,
-    batch_index_generator,
     contrastive_distillation_loss,
+    cosine_lr_schedule,
+    distillation_loss,
     remove_diagonal,
+    thermal_contrastive_distillation_loss,
     wsd_lr_schedule,
 )
+from tests.testing_utils import create_test_model
 
 
-def test_batch_index_generator():
-    """Test batch index generation with shuffling and epochs."""
-    n = 100
-    batch_size = 10
-    num_steps = 15  # 1.5 epochs
-
-    batches = list(
-        batch_index_generator(n, num_steps, batch_size, shuffle=False, seed=42)
-    )
-
-    assert len(batches) == num_steps
-
-    # Check batch sizes
-    for batch in batches:
-        assert len(batch) == batch_size
-
-    # Without shuffle, first batch should be [0, 1, ..., 9]
-    np.testing.assert_array_equal(batches[0], np.arange(10))
-
-    # Test with shuffling
-    batches_shuffled = list(
-        batch_index_generator(n, num_steps, batch_size, shuffle=True, seed=42)
-    )
-    assert len(batches_shuffled) == num_steps
-    assert not np.array_equal(batches_shuffled[0], np.arange(10))
-
-    # With same seed, should be deterministic
-    batches_shuffled2 = list(
-        batch_index_generator(n, num_steps, batch_size, shuffle=True, seed=42)
-    )
-    for b1, b2 in zip(batches_shuffled, batches_shuffled2):
-        np.testing.assert_array_equal(b1, b2)
-
-
-def test_wsd_lr_schedule():
+def test_wsd_lr_schedule() -> None:
     """Test warmup-stable-decay learning rate schedule."""
     total_steps = 1000
     num_warmup = 100
@@ -68,7 +35,20 @@ def test_wsd_lr_schedule():
     assert wsd_lr_schedule(1000, total_steps, num_warmup, num_decay) == 0.0
 
 
-def test_remove_diagonal():
+def test_cosine_lr_schedule() -> None:
+    """Test linear warmup followed by cosine decay to zero."""
+    total_steps = 1000
+    num_warmup = 100
+
+    assert cosine_lr_schedule(0, total_steps, num_warmup) == 0.0
+    assert cosine_lr_schedule(50, total_steps, num_warmup) == 0.5
+    assert cosine_lr_schedule(100, total_steps, num_warmup) == 1.0
+    assert cosine_lr_schedule(550, total_steps, num_warmup) == pytest.approx(0.5)
+    assert cosine_lr_schedule(1000, total_steps, num_warmup) == pytest.approx(0.0)
+    assert cosine_lr_schedule(200, total_steps, num_warmup) < 1.0
+
+
+def test_remove_diagonal() -> None:
     """Test diagonal removal from square matrices."""
     # 3x3 matrix
     x = torch.tensor([[1, 2, 3], [4, 5, 6], [7, 8, 9]], dtype=torch.float32)
@@ -82,7 +62,7 @@ def test_remove_diagonal():
     assert result.shape == (3, 2)
 
 
-def test_contrastive_distillation_loss():
+def test_contrastive_distillation_loss() -> None:
     """Test contrastive distillation loss computation."""
     batch_size = 4
     embedding_dim = 8
@@ -113,88 +93,94 @@ def test_contrastive_distillation_loss():
     torch.testing.assert_close(identical_loss, torch.tensor(0.0))
 
 
-def test_arrow_streaming_shuffle_basic():
-    """Test basic streaming shuffle functionality."""
-    # Create test data
-    schema = pa.schema([("id", pa.int64()), ("value", pa.float32())])
-    batch1 = pa.RecordBatch.from_arrays(
-        [pa.array([1, 2, 3, 4]), pa.array([1.0, 2.0, 3.0, 4.0])], schema=schema
+@pytest.mark.parametrize("temperatures", [(0.1,), (0.03, 0.2), (0.01, 0.1, 1.0)])
+def test_thermal_loss_and_gradients_match_per_band_standard_losses(
+    temperatures: tuple[float, ...],
+) -> None:
+    generator = torch.Generator().manual_seed(42)
+    band_dim = 4
+    layout = ThermalEmbeddingLayout(temperatures, band_dim * len(temperatures))
+    student = torch.randn(
+        6, layout.embedding_dim, generator=generator, requires_grad=True
     )
-    batch2 = pa.RecordBatch.from_arrays(
-        [pa.array([5, 6, 7, 8]), pa.array([5.0, 6.0, 7.0, 8.0])], schema=schema
-    )
-    batches = [batch1, batch2]
-
-    def batch_iter() -> Iterator[pa.RecordBatch]:
-        for batch in batches:
-            yield batch
-
-    # Test shuffling
-    results = list(
-        arrow_streaming_shuffle(
-            record_batch_iterables=[batch_iter(), batch_iter()],
-            output_batch_size=3,
-            buffer_size=5,
-            seed=42,
-        )
-    )
-
-    # Each input batch is length 4, so 8 examples produces 2 complete batches of 3.
-    assert len(results) == 2
-
-    # Each result should be a list of 2 record batches (one from each iterable)
-    for batch_pair in results:
-        assert len(batch_pair) == 2
-        assert isinstance(batch_pair[0], pa.RecordBatch)
-        assert isinstance(batch_pair[1], pa.RecordBatch)
-        assert len(batch_pair[0]) == 3  # output_batch_size
-        assert len(batch_pair[1]) == 3  # output_batch_size
-
-    # Check that the batches are shuffled
-    assert not np.array_equal(results[0][0], batches[0])
-    assert not np.array_equal(results[0][1], batches[1])
-    assert not np.array_equal(results[1][0], batches[1])
-    assert not np.array_equal(results[1][1], batches[0])
-
-    # Check that the shuffling is the same for both iterators
-    assert np.array_equal(results[0][0], results[0][1])
-    assert np.array_equal(results[1][0], results[1][1])
-
-
-def test_arrow_streaming_shuffle_deterministic():
-    """Test that streaming shuffle is deterministic with same seed."""
-    schema = pa.schema([("id", pa.int64())])
-
-    def create_batches():
-        for i in range(3):
-            batch = pa.RecordBatch.from_arrays(
-                [pa.array(list(range(i * 4, (i + 1) * 4)))], schema=schema
+    teacher = torch.randn(6, 7, generator=generator, requires_grad=True)
+    norm_teacher = F.normalize(teacher, dim=-1)
+    expected = torch.stack(
+        [
+            contrastive_distillation_loss(band, norm_teacher, temperature)
+            for band, temperature in zip(
+                layout.split(student, normalize=True), temperatures, strict=True
             )
-            yield batch
+        ]
+    ).mean()
+    actual = thermal_contrastive_distillation_loss(student, teacher, layout)
+    torch.testing.assert_close(actual, expected)
+    expected_gradients = torch.autograd.grad(expected, (student, teacher))
+    actual_gradients = torch.autograd.grad(actual, (student, teacher))
+    for actual_gradient, expected_gradient in zip(
+        actual_gradients, expected_gradients, strict=True
+    ):
+        torch.testing.assert_close(actual_gradient, expected_gradient)
 
-    def run_shuffle(seed):
-        return list(
-            arrow_streaming_shuffle(
-                record_batch_iterables=[create_batches()],
-                output_batch_size=2,
-                buffer_size=6,
-                seed=seed,
-            )
+
+def test_thermal_loss_is_invariant_to_teacher_rotation() -> None:
+    generator = torch.Generator().manual_seed(42)
+    student = F.normalize(torch.randn(6, 2, 4, generator=generator), dim=-1).flatten(-2)
+    teacher = F.normalize(torch.randn(6, 7, generator=generator), dim=-1)
+    rotation, _ = torch.linalg.qr(torch.randn(7, 7, generator=generator))
+    layout = ThermalEmbeddingLayout((0.03, 0.2), 8)
+    expected = thermal_contrastive_distillation_loss(student, teacher, layout)
+    rotated = thermal_contrastive_distillation_loss(student, teacher @ rotation, layout)
+    torch.testing.assert_close(rotated, expected)
+
+
+def test_thermal_loss_has_gradients_in_every_band() -> None:
+    generator = torch.Generator().manual_seed(42)
+    student = torch.randn(6, 8, generator=generator, requires_grad=True)
+    layout = ThermalEmbeddingLayout((0.01, 0.1), 8)
+    normalized_student = torch.cat(layout.split(student), dim=-1)
+    teacher = F.normalize(torch.randn(6, 7, generator=generator), dim=-1)
+    loss = thermal_contrastive_distillation_loss(normalized_student, teacher, layout)
+    loss.backward()
+    assert student.grad is not None
+    assert torch.isfinite(student.grad).all()
+    assert all(torch.count_nonzero(band) > 0 for band in student.grad.chunk(2, dim=-1))
+
+
+def test_each_band_matching_full_teacher_gives_zero_loss() -> None:
+    teacher = F.normalize(
+        torch.randn(6, 4, generator=torch.Generator().manual_seed(42)), dim=-1
+    )
+    student = torch.cat([teacher, teacher], dim=-1)
+    loss = thermal_contrastive_distillation_loss(
+        student, teacher, ThermalEmbeddingLayout((0.03, 0.2), 8)
+    )
+    torch.testing.assert_close(loss, torch.tensor(0.0), atol=1e-6, rtol=0)
+
+
+def test_distillation_loss_preserves_per_band_unit_norms() -> None:
+    from dataclasses import replace
+
+    plain = create_test_model()
+    sharded = plain.shard_lexical_features(
+        plain.lexical_featurize(
+            plain.tokenize(["luxical sparse", "dense model", "runtime"])
         )
+    )
+    teacher = torch.tensor([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.5, 0.5, 1.0]])
+    torch.testing.assert_close(
+        distillation_loss(plain, sharded, teacher, loss_temperature=0.05),
+        contrastive_distillation_loss(
+            plain.project_sparse_to_dense(sharded), F.normalize(teacher, dim=-1), 0.05
+        ),
+    )
 
-    results1 = run_shuffle(42)
-    results2 = run_shuffle(42)
-    results3 = run_shuffle(123)  # Different seed
-
-    # Same seed should give same results
-    assert len(results1) == len(results2)
-    for batch_pair1, batch_pair2 in zip(results1, results2):
-        assert batch_pair1[0].equals(batch_pair2[0])
-
-    # Different seed should give different results (with high probability)
-    if len(results1) > 0 and len(results3) > 0:
-        # At least one batch should be different
-        assert not all(
-            batch_pair1[0].equals(batch_pair3[0])
-            for batch_pair1, batch_pair3 in zip(results1, results3)
-        )
+    layout = ThermalEmbeddingLayout((0.02, 0.05, 0.2), 3)
+    thermal = replace(plain, thermal_layout=layout)
+    expected_thermal = distillation_loss(thermal, sharded, teacher)
+    torch.testing.assert_close(
+        expected_thermal,
+        thermal_contrastive_distillation_loss(
+            thermal.project_sparse_to_dense(sharded), teacher, layout
+        ),
+    )

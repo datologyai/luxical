@@ -1,55 +1,179 @@
-"""Huggingface integration for the Luxical embedder.
-
-Export CLI usage:
-
-```shell
-# Export to Huggingface format.
-uv run luxical_hf_wrapper.py export --checkpoint ~/Downloads/luxical_one_rc4.npz --output-dir /tmp/luxical-one
-
-# Verify the export runs just like the native Luxical codepath.
-uv run luxical_hf_wrapper.py verify --checkpoint ~/Downloads/luxical_one_rc4.npz --export-dir /tmp/luxical-one
-```
-"""
+"""Hugging Face integration and CLI utilities for Luxical."""
 
 from __future__ import annotations
 
-from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Sequence
+from typing import Any, Callable, Sequence
 
 import numpy as np
 import pyarrow as pa
 import torch
+from packaging.version import Version
 from torch import Tensor
-from transformers import PreTrainedModel, PretrainedConfig
+from transformers import AutoModel, PretrainedConfig, PreTrainedModel
 from transformers.modeling_outputs import ModelOutput
 
-from luxical.embedder import Embedder, _pack_int_dict, _unpack_int_dict
-from luxical.sparse_to_dense_neural_nets import SparseToDenseEmbedder
-from luxical.tokenization import ArrowTokenizer
+from luxical import __version__ as LUXICAL_VERSION_STR
 
-DEFAULT_EMBEDDER_FILENAME = "luxical_one_embedder.npz"  # deprecated; no longer used
+_LUXICAL_AT_LEAST_V2 = Version(LUXICAL_VERSION_STR).major >= 2
+
+DEFAULT_CHECKPOINT_FILENAME = "model.safetensors"
+DEFAULT_TOKENIZER_FILENAME = "tokenizer.json"
+
+_load_native_checkpoint: Callable[..., Any]
+model_to_tensor_state_dict: Callable[..., Any]
+
+if _LUXICAL_AT_LEAST_V2:
+    from luxical.checkpoints import (
+        DEFAULT_CHECKPOINT_FILENAME as _CKPT_DEFAULT_WEIGHTS,
+    )
+    from luxical.checkpoints import (
+        DEFAULT_TOKENIZER_FILENAME as _CKPT_DEFAULT_TOK,
+    )
+    from luxical.checkpoints import (
+        load_model as _load_native_checkpoint,
+    )
+    from luxical.checkpoints import (
+        model_from_weight_state_dict,
+        model_to_tensor_state_dict,
+    )
+
+    DEFAULT_CHECKPOINT_FILENAME = _CKPT_DEFAULT_WEIGHTS
+    DEFAULT_TOKENIZER_FILENAME = _CKPT_DEFAULT_TOK
+    model_from_tensor_state_dict = None
+else:
+    try:
+        from luxical.checkpoints import (
+            DEFAULT_CHECKPOINT_FILENAME as _CKPT_DEFAULT_WEIGHTS,
+        )
+        from luxical.checkpoints import (
+            DEFAULT_TOKENIZER_FILENAME as _CKPT_DEFAULT_TOK,
+        )
+        from luxical.checkpoints import (
+            load_model as _load_native_checkpoint,
+        )
+        from luxical.checkpoints import (
+            model_from_tensor_state_dict,
+            model_to_tensor_state_dict,
+        )
+
+        DEFAULT_CHECKPOINT_FILENAME = _CKPT_DEFAULT_WEIGHTS
+        DEFAULT_TOKENIZER_FILENAME = _CKPT_DEFAULT_TOK
+        model_from_weight_state_dict = None
+    except ImportError:
+        from luxical.embedder import Embedder  # noqa: E402
+
+        def _load_native_checkpoint(path: str | Path) -> Any:
+            return Embedder.load(path)
+
+        def model_to_tensor_state_dict(_model: object) -> Any:
+            raise RuntimeError(
+                "Hugging Face export of safetensors checkpoints requires "
+                "`luxical.checkpoints.model_to_tensor_state_dict` "
+                "(luxical 1.x with the checkpoints module, or luxical>=2)."
+            )
+
+        model_from_tensor_state_dict = None
+        model_from_weight_state_dict = None
+
+
+def _deserialize_luxical_from_hf_state_dict(
+    state_dict: dict[str, Tensor],
+    *,
+    tokenizer_text: str | None,
+) -> Any:
+    if _LUXICAL_AT_LEAST_V2:
+        if tokenizer_text is None:
+            raise ValueError(
+                f"Luxical {LUXICAL_VERSION_STR} requires `{DEFAULT_TOKENIZER_FILENAME}` "
+                "next to the safetensors weights."
+            )
+        from luxical.tokenization import ArrowTokenizer
+
+        return model_from_weight_state_dict(
+            ArrowTokenizer(tokenizer_text),
+            state_dict,
+        )
+    if model_from_tensor_state_dict is None:
+        raise RuntimeError(
+            "Cannot load Luxical HF weights: install luxical with the `checkpoints` "
+            "module (development 1.x) or upgrade to luxical>=2."
+        )
+    return model_from_tensor_state_dict(state_dict)
+
+
+def _native_embedding_dim(model: object) -> int:
+    dense = getattr(model, "dense_projector", None)
+    if dense is not None:
+        return int(dense.output_dim)
+    return int(model.embedding_dim)  # type: ignore[attr-defined]
+
+
+def _native_max_ngram_length(model: object) -> int:
+    lf = getattr(model, "lexical_feature_extractor", None)
+    if lf is not None:
+        return int(lf.vocabulary_ngrams.shape[1])
+    return int(model.max_ngram_length)  # type: ignore[attr-defined]
+
+
+def _native_thermal_temperatures(model: object) -> list[float] | None:
+    layout = getattr(model, "thermal_layout", None)
+    return None if layout is None else list(layout.temperatures)
+
+
+def _native_vocab_size(model: object) -> int | None:
+    lf = getattr(model, "lexical_feature_extractor", None)
+    if lf is not None:
+        return int(lf.vocabulary_ngrams.shape[0])
+    dense = getattr(model, "dense_projector", None)
+    if dense is not None:
+        return int(dense.input_dim)
+    return None
+
+
+def _native_embedding_tiers(model: object) -> list[list[int]] | None:
+    dense = getattr(model, "dense_projector", None)
+    if dense is None:
+        return None
+    tiers = getattr(dense, "embedding_tiers", None)
+    if tiers is None:
+        return None
+    return [[int(t.vocab_size), int(t.embedding_dim), int(t.num_shards)] for t in tiers]
+
+
+def _batch_embed_native(
+    model: object,
+    texts: Sequence[str] | pa.StringArray,
+    *,
+    batch_size: int,
+    progress_bars: bool,
+) -> np.ndarray:
+    batch = getattr(model, "batch_embed_texts", None)
+    if batch is not None:
+        return batch(texts, batch_size=batch_size, progress_bars=progress_bars)
+    return model(texts, batch_size=batch_size, progress_bars=progress_bars)  # type: ignore[operator]
 
 
 class LuxicalOneConfig(PretrainedConfig):
-    """Configuration for the Luxical Huggingface wrapper.
-
-    Generic for any Luxical `Embedder` serialized in format version 1.
-    """
-
     model_type = "luxical-one"
 
     def __init__(
         self,
         *,
+        vocab_size: int | None = None,
         max_ngram_length: int | None = None,
         embedding_dim: int | None = None,
+        embedding_tiers: list[list[int]] | None = None,
+        thermal_temperatures: list[float] | None = None,
         **kwargs,
     ) -> None:
         super().__init__(**kwargs)
+        self.vocab_size = vocab_size
         self.max_ngram_length = max_ngram_length
         self.embedding_dim = embedding_dim
+        self.embedding_tiers = embedding_tiers
+        self.thermal_temperatures = thermal_temperatures
 
 
 @dataclass
@@ -58,41 +182,45 @@ class LuxicalOneModelOutput(ModelOutput):
 
 
 class LuxicalOneModel(PreTrainedModel):
-    """Huggingface `PreTrainedModel` wrapper around a Luxical `Embedder`.
-
-    Not tied to a specific checkpoint; reconstructs the `Embedder` from
-    serialized state stored in the weights. Safetensors-only export.
-    """
-
     config_class = LuxicalOneConfig
 
     @classmethod
-    def from_pretrained(cls, pretrained_model_name_or_path, *model_args, **kwargs):  # type: ignore[override]
-        """Load model and reconstruct the Luxical embedder from safetensors.
-
-        Keeps logic minimal and safetensors-only to avoid legacy branches.
-        """
+    def from_pretrained(  # type: ignore[override]
+        cls,
+        pretrained_model_name_or_path,
+        *model_args,
+        revision: str | None = None,
+        cache_dir: str | Path | None = None,
+        force_download: bool = False,
+        proxies: dict[str, str] | None = None,
+        token: str | bool | None = None,
+        local_files_only: bool = False,
+        **kwargs,
+    ):
         model = super().from_pretrained(
-            pretrained_model_name_or_path, *model_args, **kwargs
+            pretrained_model_name_or_path,
+            *model_args,
+            revision=revision,
+            cache_dir=cache_dir,
+            force_download=force_download,
+            proxies=proxies,
+            token=token,
+            local_files_only=local_files_only,
+            **kwargs,
         )
+        if model._model is not None:
+            return model
+
         try:
+            from safetensors.torch import load_file as load_safetensors
             from transformers.utils import SAFE_WEIGHTS_NAME, cached_file
-            from safetensors.torch import load_file as load_safetensors  # type: ignore
         except Exception:
             return model
 
-        revision = kwargs.get("revision")
-        cache_dir = kwargs.get("cache_dir")
-        force_download = kwargs.get("force_download", False)
-        proxies = kwargs.get("proxies")
-        token = kwargs.get("token")
-        local_files_only = kwargs.get("local_files_only", False)
-
-        weight_path = None
-        try:
-            weight_path = cached_file(
+        def _resolve_hub_file(filename: str) -> str | None:
+            return cached_file(
                 pretrained_model_name_or_path,
-                SAFE_WEIGHTS_NAME,
+                filename,
                 revision=revision,
                 cache_dir=cache_dir,
                 force_download=force_download,
@@ -100,41 +228,75 @@ class LuxicalOneModel(PreTrainedModel):
                 token=token,
                 local_files_only=local_files_only,
             )
+
+        weight_path = None
+        try:
+            weight_path = _resolve_hub_file(SAFE_WEIGHTS_NAME)
         except Exception:
             pass
+
         if weight_path is None:
-            cand = Path(pretrained_model_name_or_path) / "model.safetensors"
-            if cand.exists():
-                weight_path = str(cand)
+            candidate = (
+                Path(pretrained_model_name_or_path) / DEFAULT_CHECKPOINT_FILENAME
+            )
+            if candidate.exists():
+                weight_path = str(candidate)
 
         if weight_path is not None:
+            state_dict = load_safetensors(weight_path)
+            tokenizer_path: Path | None = None
             try:
-                sd = load_safetensors(weight_path)
-                model._embedder = _embedder_from_state_dict(sd)
-                model._embedder_path = None
+                resolved_tok = _resolve_hub_file(DEFAULT_TOKENIZER_FILENAME)
+                if resolved_tok is not None:
+                    tokenizer_path = Path(resolved_tok)
             except Exception:
-                pass
+                tokenizer_path = None
+
+            if tokenizer_path is None:
+                sibling_tok = Path(weight_path).parent / DEFAULT_TOKENIZER_FILENAME
+                if sibling_tok.is_file():
+                    tokenizer_path = sibling_tok
+
+            tokenizer_text: str | None = None
+            if _LUXICAL_AT_LEAST_V2:
+                if tokenizer_path is None or not tokenizer_path.is_file():
+                    raise FileNotFoundError(
+                        f"Expected `{DEFAULT_TOKENIZER_FILENAME}` beside {weight_path} "
+                        f"or in `{pretrained_model_name_or_path}`."
+                    )
+                tokenizer_text = tokenizer_path.read_text(encoding="utf-8")
+            elif tokenizer_path is not None and tokenizer_path.is_file():
+                tokenizer_text = tokenizer_path.read_text(encoding="utf-8")
+
+            model._model = _deserialize_luxical_from_hf_state_dict(
+                state_dict,
+                tokenizer_text=tokenizer_text,
+            )
+            model.post_init()
         return model
 
     def __init__(
         self,
         config: LuxicalOneConfig,
         *,
-        embedder: Embedder | None = None,
-        embedder_path: str | Path | None = None,
+        model: object | None = None,
     ) -> None:
-        self._embedder: Embedder | None = embedder
-        self._embedder_path: Path | None = (
-            Path(embedder_path).resolve() if embedder_path is not None else None
-        )
+        self._model = model
         super().__init__(config)
         self.post_init()
 
     def post_init(self) -> None:
         super().post_init()
-        if self._embedder is not None:
-            self.config.embedding_dim = self._embedder.embedding_dim
-            self.config.max_ngram_length = self._embedder.max_ngram_length
+        if self._model is not None:
+            self.config.vocab_size = _native_vocab_size(self._model)
+            self.config.embedding_dim = _native_embedding_dim(self._model)
+            self.config.max_ngram_length = _native_max_ngram_length(self._model)
+            self.config.embedding_tiers = _native_embedding_tiers(self._model)
+            self.config.thermal_temperatures = _native_thermal_temperatures(self._model)
+
+    @property
+    def thermal_layout(self) -> Any:
+        return getattr(self.to_luxical_model(), "thermal_layout", None)
 
     def forward(
         self,
@@ -144,15 +306,15 @@ class LuxicalOneModel(PreTrainedModel):
         progress_bars: bool = False,
     ) -> LuxicalOneModelOutput:
         if input_texts is None:
-            msg = "input_texts must be provided"
-            raise ValueError(msg)
-        embedder = self._ensure_embedder_loaded()
-        embeddings_np = embedder(
-            texts=input_texts,
-            batch_size=batch_size,
-            progress_bars=progress_bars,
+            raise ValueError("input_texts must be provided")
+        embeddings = torch.from_numpy(
+            _batch_embed_native(
+                self.to_luxical_model(),
+                input_texts,
+                batch_size=batch_size,
+                progress_bars=progress_bars,
+            )
         )
-        embeddings = torch.from_numpy(embeddings_np)
         return LuxicalOneModelOutput(embeddings=embeddings)
 
     def save_pretrained(
@@ -160,197 +322,192 @@ class LuxicalOneModel(PreTrainedModel):
         save_directory: str | Path,
         *args,
         **kwargs,
-    ) -> tuple[OrderedDict[str, Tensor], LuxicalOneConfig]:
+    ) -> tuple[dict[str, Tensor], LuxicalOneConfig]:
         save_path = Path(save_directory)
         save_path.mkdir(parents=True, exist_ok=True)
-        # Prepare config with auto_map so AutoModel can import this module when
-        # loading from a Hub/local repo with trust_remote_code=True.
         self.config.auto_map = {
             "AutoConfig": "luxical_hf_wrapper.LuxicalOneConfig",
             "AutoModel": "luxical_hf_wrapper.LuxicalOneModel",
         }
-        # Persist the embedder inside a single Safetensors file.
-        embedder = self._ensure_embedder_loaded()
-        state_dict = _embedder_to_state_dict(embedder)
-        from safetensors.torch import save_file as save_safetensors  # type: ignore
+        luxical_model = self.to_luxical_model()
+        if _LUXICAL_AT_LEAST_V2:
+            (save_path / DEFAULT_TOKENIZER_FILENAME).write_text(
+                luxical_model.tokenizer.to_str(),  # type: ignore[attr-defined]
+                encoding="utf-8",
+            )
+        state_dict = model_to_tensor_state_dict(luxical_model)
+        from safetensors.torch import save_file as save_safetensors
 
-        save_safetensors(state_dict, str(save_path / "model.safetensors"))
-        # Copy this module alongside to support remote code loading.
+        save_safetensors(state_dict, str(save_path / DEFAULT_CHECKPOINT_FILENAME))
+
         import inspect
         import shutil
 
         module_src = Path(inspect.getsourcefile(LuxicalOneModel) or __file__).resolve()
         shutil.copyfile(module_src, save_path / "luxical_hf_wrapper.py")
-        # Save config.json last.
         self.config.save_pretrained(save_path)
         return state_dict, self.config
 
-    def load_state_dict(
-        self, state_dict: OrderedDict[str, Tensor], strict: bool = True
-    ):  # type: ignore[override]
-        # Interpret the state dict as a serialized Luxical Embedder and rebuild it.
-        try:
-            self._embedder = _embedder_from_state_dict(state_dict)
-            self._embedder_path = None
-            # Update config fields if available
-            self.config.embedding_dim = self._embedder.embedding_dim
-            self.config.max_ngram_length = self._embedder.max_ngram_length
+    def load_state_dict(self, state_dict: dict[str, Tensor], strict: bool = True):  # type: ignore[override]
+        if not state_dict and not strict:
             return torch.nn.modules.module._IncompatibleKeys([], [])
-        except KeyError:
-            if strict:
-                missing = list(state_dict.keys())
-                raise NotImplementedError(
-                    "LuxicalOneModel expected serialized embedder tensors; "
-                    f"unexpected keys: {missing}"
+        tokenizer_text: str | None = None
+        if _LUXICAL_AT_LEAST_V2:
+            name_or_path = getattr(self.config, "_name_or_path", None) or getattr(
+                self.config, "name_or_path", None
+            )
+            if not name_or_path:
+                if not strict:
+                    return torch.nn.modules.module._IncompatibleKeys(
+                        [], list(state_dict.keys())
+                    )
+                raise ValueError(
+                    "Luxical checkpoint loading requires `config.name_or_path` to resolve "
+                    f"`{DEFAULT_TOKENIZER_FILENAME}`."
                 )
+            from transformers.utils import cached_file
+
+            try:
+                resolved = cached_file(str(name_or_path), DEFAULT_TOKENIZER_FILENAME)
+                if resolved is not None:
+                    tokenizer_text = Path(resolved).read_text(encoding="utf-8")
+            except Exception:
+                if not strict:
+                    return torch.nn.modules.module._IncompatibleKeys(
+                        [], list(state_dict.keys())
+                    )
+                raise
+            if tokenizer_text is None:
+                if not strict:
+                    return torch.nn.modules.module._IncompatibleKeys(
+                        [], list(state_dict.keys())
+                    )
+                raise FileNotFoundError(
+                    f"Could not resolve `{DEFAULT_TOKENIZER_FILENAME}` from `{name_or_path}`."
+                )
+        else:
+            name_or_path = getattr(self.config, "_name_or_path", None) or getattr(
+                self.config, "name_or_path", None
+            )
+            if name_or_path:
+                try:
+                    from transformers.utils import cached_file
+
+                    resolved = cached_file(
+                        str(name_or_path),
+                        DEFAULT_TOKENIZER_FILENAME,
+                    )
+                    tok_path = Path(resolved)
+                    if tok_path.is_file():
+                        tokenizer_text = tok_path.read_text(encoding="utf-8")
+                except Exception:
+                    tokenizer_text = None
+        try:
+            self._model = _deserialize_luxical_from_hf_state_dict(
+                state_dict,
+                tokenizer_text=tokenizer_text,
+            )
+            self.config.vocab_size = _native_vocab_size(self._model)
+            self.config.embedding_dim = _native_embedding_dim(self._model)
+            self.config.max_ngram_length = _native_max_ngram_length(self._model)
+            self.config.embedding_tiers = _native_embedding_tiers(self._model)
+            self.config.thermal_temperatures = _native_thermal_temperatures(self._model)
+            return torch.nn.modules.module._IncompatibleKeys([], [])
+        except KeyError as exc:
+            if strict:
+                raise NotImplementedError(
+                    "LuxicalOneModel expected serialized Luxical weight tensors "
+                    f"({exc})."
+                ) from exc
             return torch.nn.modules.module._IncompatibleKeys(
-                [], list(state_dict.keys())
+                [],
+                list(state_dict.keys()),
             )
 
     def get_input_embeddings(self) -> torch.nn.Module:
-        msg = "LuxicalOneModel does not expose token embeddings."
-        raise NotImplementedError(msg)
+        raise NotImplementedError("LuxicalOneModel does not expose token embeddings.")
 
     def set_input_embeddings(self, value: torch.nn.Module) -> None:
-        msg = "LuxicalOneModel does not support replacing token embeddings."
-        raise NotImplementedError(msg)
-
-    def resize_token_embeddings(self, *args, **kwargs) -> None:
-        msg = "LuxicalOneModel does not use token embeddings."
-        raise NotImplementedError(msg)
-
-    def _ensure_embedder_loaded(self) -> Embedder:
-        if self._embedder is not None:
-            return self._embedder
-        raise RuntimeError(
-            "Luxical embedder is not initialized. Load this model via "
-            "AutoModel/LuxicalOneModel.from_pretrained so weights can be "
-            "decoded into an Embedder."
+        raise NotImplementedError(
+            "LuxicalOneModel does not support replacing token embeddings."
         )
 
-    # No legacy file-based loader; all state lives in model.safetensors.
+    def resize_token_embeddings(self, *args, **kwargs) -> None:
+        raise NotImplementedError("LuxicalOneModel does not use token embeddings.")
+
+    def to_luxical_model(self) -> Any:
+        if self._model is None:
+            raise RuntimeError(
+                "Luxical model is not initialized. Load this model via "
+                "AutoModel/LuxicalOneModel.from_pretrained so weights can be "
+                "decoded into the native Luxical model object."
+            )
+        return self._model
 
 
-def export_embedder_to_huggingface_directory(
-    embedder: Embedder,
+def export_to_huggingface(
+    model: object,
     save_directory: str | Path,
     *,
     config_overrides: dict[str, object] | None = None,
 ) -> Path:
     save_path = Path(save_directory)
     config = LuxicalOneConfig(
-        max_ngram_length=embedder.max_ngram_length,
-        embedding_dim=embedder.embedding_dim,
+        vocab_size=_native_vocab_size(model),
+        max_ngram_length=_native_max_ngram_length(model),
+        embedding_dim=_native_embedding_dim(model),
+        embedding_tiers=_native_embedding_tiers(model),
+        thermal_temperatures=_native_thermal_temperatures(model),
         **(config_overrides or {}),
     )
     config.name_or_path = str(save_path.resolve())
-    model = LuxicalOneModel(config=config, embedder=embedder)
-    model.save_pretrained(save_path)
+    hf_model = LuxicalOneModel(config=config, model=model)
+    hf_model.save_pretrained(save_path)
     return save_path
 
 
-# No global Auto* registration; exports include `auto_map` in config.json.
-
-
-def _embedder_to_state_dict(embedder: Embedder) -> OrderedDict[str, Tensor]:
-    sd: "OrderedDict[str, Tensor]" = OrderedDict()
-    # Version
-    sd["embedder.version"] = torch.tensor([1], dtype=torch.long)
-    # Tokenizer json bytes
-    tok_bytes = np.frombuffer(
-        embedder.tokenizer.to_str().encode("utf-8"), dtype=np.uint8
-    )
-    sd["embedder.tokenizer"] = torch.from_numpy(tok_bytes.copy())
-    # Recognized ngrams
-    sd["embedder.recognized_ngrams"] = torch.from_numpy(
-        embedder.recognized_ngrams.astype(np.int64, copy=False)
-    )
-    # Hash map keys/values
-    keys, vals = _unpack_int_dict(embedder.ngram_hash_to_ngram_idx)
-    sd["embedder.ngram_keys"] = torch.from_numpy(keys.astype(np.int64, copy=False))
-    sd["embedder.ngram_vals"] = torch.from_numpy(vals.astype(np.int64, copy=False))
-    # IDF
-    sd["embedder.idf_values"] = torch.from_numpy(
-        embedder.idf_values.astype(np.float32, copy=False)
-    )
-    # Layers
-    layers = embedder.bow_to_dense_embedder.layers
-    sd["embedder.num_layers"] = torch.tensor([len(layers)], dtype=torch.long)
-    for i, layer in enumerate(layers):
-        sd[f"embedder.nn_layer_{i}"] = torch.from_numpy(
-            layer.astype(np.float32, copy=False)
-        )
-    return sd
-
-
-def _embedder_from_state_dict(state_dict: OrderedDict[str, Tensor]) -> Embedder:
-    version = int(state_dict["embedder.version"][0].item())
-    if version != 1:
-        raise NotImplementedError(f"Unsupported embedder version: {version}")
-    tok_bytes = bytes(
-        state_dict["embedder.tokenizer"].cpu().numpy().astype(np.uint8).tolist()
-    )
-    tokenizer = ArrowTokenizer(tok_bytes.decode("utf-8"))
-    recognized_ngrams = (
-        state_dict["embedder.recognized_ngrams"]
-        .cpu()
-        .numpy()
-        .astype(np.int64, copy=False)
-    )
-    keys = state_dict["embedder.ngram_keys"].cpu().numpy().astype(np.int64, copy=False)
-    vals = state_dict["embedder.ngram_vals"].cpu().numpy().astype(np.int64, copy=False)
-    ngram_map = _pack_int_dict(keys, vals)
-    idf_values = (
-        state_dict["embedder.idf_values"].cpu().numpy().astype(np.float32, copy=False)
-    )
-    num_layers = int(state_dict["embedder.num_layers"][0].item())
-    layers = [
-        state_dict[f"embedder.nn_layer_{i}"]
-        .cpu()
-        .numpy()
-        .astype(np.float32, copy=False)
-        for i in range(num_layers)
-    ]
-    s2d = SparseToDenseEmbedder(layers=layers)
-    return Embedder(
-        tokenizer=tokenizer,
-        recognized_ngrams=recognized_ngrams,
-        ngram_hash_to_ngram_idx=ngram_map,
-        idf_values=idf_values,
-        bow_to_dense_embedder=s2d,
-    )
+def load_from_huggingface(model_name_or_path: str | Path) -> Any:
+    hf_model = AutoModel.from_pretrained(model_name_or_path, trust_remote_code=True)
+    if not isinstance(hf_model, LuxicalOneModel):
+        if not hasattr(hf_model, "to_luxical_model"):
+            raise TypeError(
+                "Expected a Luxical Hugging Face wrapper with `to_luxical_model()`."
+            )
+        return hf_model.to_luxical_model()
+    return hf_model.to_luxical_model()
 
 
 def _parse_cli_args() -> tuple[str, dict[str, object]]:
     import argparse
 
     parser = argparse.ArgumentParser(
-        description="Luxical One Huggingface wrapper: export and verify utilities.",
+        description="Luxical Hugging Face export and verification utilities.",
     )
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     p_export = sub.add_parser(
         "export",
-        help="Export a HF-formatted directory from a Luxical embedder .npz checkpoint",
+        help="Export a Hugging Face directory from a Luxical checkpoint",
     )
     p_export.add_argument(
         "--checkpoint",
         type=str,
-        help="Path to Luxical embedder .npz checkpoint",
+        help="Path to a Luxical `.npz`, native checkpoint directory, or HF export directory",
     )
     p_export.add_argument(
         "--output-dir",
         type=str,
-        help="Directory to write the Huggingface-formatted model",
+        help="Directory to write the Hugging Face model",
     )
 
     p_verify = sub.add_parser(
-        "verify", help="Verify HF-loaded model matches native Embedder outputs"
+        "verify",
+        help="Verify Hugging Face-loaded model matches native Luxical outputs",
     )
     p_verify.add_argument(
         "--checkpoint",
         type=str,
-        help="Path to Luxical embedder .npz checkpoint",
+        help="Path to a Luxical `.npz`, native checkpoint directory, or HF export directory",
     )
     p_verify.add_argument(
         "--export-dir",
@@ -365,51 +522,77 @@ def _parse_cli_args() -> tuple[str, dict[str, object]]:
 def _sample_texts() -> list[str]:
     return [
         "Luxical embeddings make tf-idf sparkle.",
-        "This sentence tests the Huggingface wrapper path.",
+        "This sentence tests the Hugging Face wrapper path.",
         "Short.",
     ]
 
 
 def _cmd_export(checkpoint: str, output_dir: str) -> None:
-    ckpt_path = Path(checkpoint).expanduser().resolve()
-    if not ckpt_path.exists():
-        raise FileNotFoundError(f"Checkpoint not found at {ckpt_path}.")
-    out_dir = Path(output_dir).expanduser().resolve()
-    out_dir.mkdir(parents=True, exist_ok=True)
-    embedder = Embedder.load(ckpt_path)
-    export_embedder_to_huggingface_directory(embedder, out_dir)
-    print(f"Huggingface directory written to {out_dir}")
+    checkpoint_path = Path(checkpoint).expanduser().resolve()
+    if not checkpoint_path.exists():
+        raise FileNotFoundError(f"Checkpoint not found at {checkpoint_path}.")
+    output_path = Path(output_dir).expanduser().resolve()
+    output_path.mkdir(parents=True, exist_ok=True)
+    model = _load_native_checkpoint(checkpoint_path)
+    export_to_huggingface(model, output_path)
+    print(f"Hugging Face directory written to {output_path}")
 
 
 def _cmd_verify(checkpoint: str, export_dir: str) -> None:
-    ckpt_path = Path(checkpoint).expanduser().resolve()
-    if not ckpt_path.exists():
-        raise FileNotFoundError(f"Checkpoint not found at {ckpt_path}.")
-    exp_dir = Path(export_dir).expanduser().resolve()
-    exp_dir.mkdir(parents=True, exist_ok=True)
+    checkpoint_path = Path(checkpoint).expanduser().resolve()
+    if not checkpoint_path.exists():
+        raise FileNotFoundError(f"Checkpoint not found at {checkpoint_path}.")
+    export_path = Path(export_dir).expanduser().resolve()
+    export_path.mkdir(parents=True, exist_ok=True)
 
     texts = _sample_texts()
-    embedder = Embedder.load(ckpt_path)
-    ref = embedder(texts)
+    model = _load_native_checkpoint(checkpoint_path)
+    reference = _batch_embed_native(
+        model,
+        texts,
+        batch_size=4096,
+        progress_bars=False,
+    )
 
-    export_embedder_to_huggingface_directory(embedder, exp_dir)
-    # Load using AutoModel so this mirrors user experience, with remote code.
-    from transformers import AutoModel  # local import to keep top-level light
-
-    model = AutoModel.from_pretrained(exp_dir, trust_remote_code=True)
-    model.eval()
+    export_to_huggingface(model, export_path)
+    hf_model = AutoModel.from_pretrained(export_path, trust_remote_code=True)
+    hf_model.eval()
     with torch.inference_mode():
-        out = model(texts).embeddings.cpu().numpy()
+        actual = hf_model(texts).embeddings.cpu().numpy()
 
-    np.testing.assert_allclose(out, ref, rtol=1e-5, atol=1e-6)
-    print("Verification succeeded: Huggingface model matches embedder output.")
+    np.testing.assert_allclose(actual, reference, rtol=1e-5, atol=1e-6)
+    print("Verification succeeded: Hugging Face model matches native Luxical output.")
 
+
+_public: list[str] = [
+    "LuxicalOneConfig",
+    "LuxicalOneModel",
+    "DEFAULT_CHECKPOINT_FILENAME",
+    "DEFAULT_TOKENIZER_FILENAME",
+    "export_to_huggingface",
+    "load_from_huggingface",
+    "load_model",
+    "model_to_tensor_state_dict",
+]
+if _LUXICAL_AT_LEAST_V2:
+    _public.append("model_from_weight_state_dict")
+else:
+    if model_from_tensor_state_dict is not None:
+        _public.append("model_from_tensor_state_dict")
+
+__all__ = _public
+
+load_model = _load_native_checkpoint
 
 if __name__ == "__main__":
-    cmd, kv = _parse_cli_args()
-    if cmd == "export":
-        _cmd_export(checkpoint=str(kv["checkpoint"]), output_dir=str(kv["output_dir"]))
-    elif cmd == "verify":
-        _cmd_verify(checkpoint=str(kv["checkpoint"]), export_dir=str(kv["export_dir"]))
+    command, values = _parse_cli_args()
+    if command == "export":
+        _cmd_export(
+            checkpoint=str(values["checkpoint"]), output_dir=str(values["output_dir"])
+        )
+    elif command == "verify":
+        _cmd_verify(
+            checkpoint=str(values["checkpoint"]), export_dir=str(values["export_dir"])
+        )
     else:
-        raise SystemExit(f"Unknown command: {cmd}")
+        raise SystemExit(f"Unknown command: {command}")
