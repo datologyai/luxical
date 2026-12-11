@@ -460,19 +460,3 @@ def test_space_saving_and_merge_reject_out_of_u32_range_tokens() -> None:
     )
     with pytest.raises(ValueError, match="must be <"):
         merge_summaries([bad_big], num_top_items=10)
-
-
-@pytest.mark.parametrize("bad_indices", [[-1, 0], [2, 1], [5, 0], [0, 7]])
-def test_native_space_saving_rejects_invalid_sampled_indices(
-    bad_indices: list[int],
-) -> None:
-    from luxical._native import NativeSpaceSavingSummary
-
-    native = NativeSpaceSavingSummary(max_ngram_length=2, num_top_items=10)
-    with pytest.raises(ValueError, match="sampled_flat_indices"):
-        native.update_batch(
-            np.array([1, 2, 3, 4], dtype=np.uint32),
-            np.array([0, 4], dtype=np.int64),
-            np.array(bad_indices, dtype=np.int64),
-            np.array([0, len(bad_indices)], dtype=np.int64),
-        )

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasher, Hasher};
 
 use rayon::prelude::*;
@@ -14,6 +14,93 @@ const SHARD_HASH_SHIFT: u32 = 40;
 const SMALL_COUNT_LIMIT: usize = 65_536;
 
 const FIB_MULT_64: u64 = 0x9e37_79b9_7f4a_7c15;
+
+#[inline(always)]
+fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+struct SplitMix64 {
+    state: u64,
+}
+
+impl SplitMix64 {
+    #[inline(always)]
+    fn new(seed: u64) -> Self {
+        Self { state: seed }
+    }
+
+    #[inline(always)]
+    fn next_u64(&mut self) -> u64 {
+        self.state = self.state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    /// Unbiased uniform integer in `0..bound` via Lemire's nearly-divisionless method.
+    #[inline(always)]
+    fn next_bounded(&mut self, bound: u64) -> u64 {
+        let mut x = self.next_u64();
+        let mut m = (x as u128) * (bound as u128);
+        let mut l = m as u64;
+        if l < bound {
+            let threshold = bound.wrapping_neg() % bound;
+            while l < threshold {
+                x = self.next_u64();
+                m = (x as u128) * (bound as u128);
+                l = m as u64;
+            }
+        }
+        (m >> 64) as u64
+    }
+}
+
+#[inline(always)]
+fn count_ngrams_in_document(num_tokens: usize, max_ngram_length: usize) -> u64 {
+    let mut total = 0u64;
+    for ngram_len in 1..=max_ngram_length {
+        if num_tokens >= ngram_len {
+            total += (num_tokens - ngram_len + 1) as u64;
+        }
+    }
+    total
+}
+
+/// Uniformly sample `cap` distinct n-gram indices in `0..total_doc_ngrams` in ascending order
+/// using Floyd's O(k) algorithm, seeded deterministically from `(base_seed, doc_index)`.
+///
+/// Returns `None` when `total_doc_ngrams <= cap` (caller should process all n-grams directly).
+fn sample_document_indices(
+    total_doc_ngrams: u64,
+    cap: usize,
+    base_seed: u64,
+    doc_index: u64,
+) -> Option<Vec<u64>> {
+    let k = cap as u64;
+    if total_doc_ngrams <= k {
+        return None;
+    }
+    if cap == 0 {
+        return Some(Vec::new());
+    }
+    let mut rng = SplitMix64::new(splitmix64(base_seed ^ doc_index.wrapping_mul(FIB_MULT_64)));
+    let mut chosen: HashSet<u64, MixU64BuildHasher> =
+        HashSet::with_capacity_and_hasher(cap, MixU64BuildHasher);
+    for j in (total_doc_ngrams - k)..total_doc_ngrams {
+        let t = rng.next_bounded(j + 1);
+        if !chosen.insert(t) {
+            chosen.insert(j);
+        }
+    }
+    let mut out: Vec<u64> = chosen.into_iter().collect();
+    out.sort_unstable();
+    Some(out)
+}
 
 /// Fast non-cryptographic hasher for `u64` keys that are already 64-bit FNV-1a hashes.
 #[derive(Default)]
@@ -151,108 +238,102 @@ impl SpaceSavingShard {
         self.hash_to_idx.insert(ngh, new_idx as u32);
     }
 
-    pub fn update_batch_full(
+    #[inline]
+    fn update_doc_full(
         &mut self,
-        flat_tokens: &[u32],
-        doc_offsets: &[i64],
+        tokens: &[u32],
         shard_index: usize,
         num_shards: usize,
+        ng_buf: &mut [u32],
     ) -> Result<u64, String> {
         let width = self.max_ngram_length;
-        let num_docs = doc_offsets.len().saturating_sub(1);
-        let mut ng_buf = vec![EMPTY_TOKEN_VAL; width];
+        if tokens.contains(&EMPTY_TOKEN_VAL) {
+            return Err("Input tokens contain reserved empty-token sentinel u32::MAX.".into());
+        }
+        let n = tokens.len();
         let mut total_seen = 0u64;
-
-        for doc in 0..num_docs {
-            let start_tok = doc_offsets[doc] as usize;
-            let end_tok = doc_offsets[doc + 1] as usize;
-            let tokens = &flat_tokens[start_tok..end_tok];
-            if tokens.contains(&EMPTY_TOKEN_VAL) {
-                return Err("Input tokens contain reserved empty-token sentinel u32::MAX.".into());
-            }
-            let n = tokens.len();
-            for pos in 0..n {
-                let max_len = width.min(n - pos);
-                total_seen += max_len as u64;
-                let mut h = FNV_OFFSET_BASIS_64;
-                for offset in 0..max_len {
-                    h = fnv1a_step_u32(h, tokens[pos + offset]);
-                    let rem = width - 1 - offset;
-                    let full_h = fnv1a_pad_empty(h, rem);
-                    if num_shards > 1 && shard_of_hash(full_h, num_shards) != shard_index {
-                        continue;
-                    }
-                    let ngram_len = offset + 1;
-                    ng_buf[..ngram_len].copy_from_slice(&tokens[pos..pos + ngram_len]);
-                    ng_buf[ngram_len..].fill(EMPTY_TOKEN_VAL);
-                    self.apply_ngram(&ng_buf, full_h);
+        for pos in 0..n {
+            let max_len = width.min(n - pos);
+            total_seen += max_len as u64;
+            let mut h = FNV_OFFSET_BASIS_64;
+            for offset in 0..max_len {
+                h = fnv1a_step_u32(h, tokens[pos + offset]);
+                let rem = width - 1 - offset;
+                let full_h = fnv1a_pad_empty(h, rem);
+                if num_shards > 1 && shard_of_hash(full_h, num_shards) != shard_index {
+                    continue;
                 }
+                let ngram_len = offset + 1;
+                ng_buf[..ngram_len].copy_from_slice(&tokens[pos..pos + ngram_len]);
+                ng_buf[ngram_len..].fill(EMPTY_TOKEN_VAL);
+                self.apply_ngram(ng_buf, full_h);
             }
         }
         Ok(total_seen)
     }
 
-    pub fn update_batch_sampled(
+    #[inline]
+    fn update_doc_sampled(
+        &mut self,
+        tokens: &[u32],
+        sampled: &[u64],
+        shard_index: usize,
+        num_shards: usize,
+        ng_buf: &mut [u32],
+    ) -> Result<u64, String> {
+        let width = self.max_ngram_length;
+        if tokens.contains(&EMPTY_TOKEN_VAL) {
+            return Err("Input tokens contain reserved empty-token sentinel u32::MAX.".into());
+        }
+        let mut s_pos = 0usize;
+        let mut running_offset = 0u64;
+        let mut total_seen = 0u64;
+
+        for ngram_len in 1..=width {
+            if tokens.len() < ngram_len {
+                break;
+            }
+            let count_of_len = (tokens.len() - ngram_len + 1) as u64;
+            let next_offset = running_offset + count_of_len;
+            while s_pos < sampled.len() && sampled[s_pos] < next_offset {
+                let doc_pos = (sampled[s_pos] - running_offset) as usize;
+                s_pos += 1;
+                total_seen += 1;
+                ng_buf[..ngram_len].copy_from_slice(&tokens[doc_pos..doc_pos + ngram_len]);
+                ng_buf[ngram_len..].fill(EMPTY_TOKEN_VAL);
+                let full_h = fnv1a_hash_u32_slice(ng_buf);
+                if num_shards > 1 && shard_of_hash(full_h, num_shards) != shard_index {
+                    continue;
+                }
+                self.apply_ngram(ng_buf, full_h);
+            }
+            running_offset = next_offset;
+        }
+        Ok(total_seen)
+    }
+
+    pub fn update_batch(
         &mut self,
         flat_tokens: &[u32],
         doc_offsets: &[i64],
-        sampled_flat_indices: &[i64],
-        sampled_offsets: &[i64],
+        doc_samples: Option<&[Option<Vec<u64>>]>,
         shard_index: usize,
         num_shards: usize,
     ) -> Result<u64, String> {
-        let width = self.max_ngram_length;
         let num_docs = doc_offsets.len().saturating_sub(1);
-        let mut ng_buf = vec![EMPTY_TOKEN_VAL; width];
+        let mut ng_buf = vec![EMPTY_TOKEN_VAL; self.max_ngram_length];
         let mut total_seen = 0u64;
 
         for doc in 0..num_docs {
             let start_tok = doc_offsets[doc] as usize;
             let end_tok = doc_offsets[doc + 1] as usize;
             let tokens = &flat_tokens[start_tok..end_tok];
-            if tokens.contains(&EMPTY_TOKEN_VAL) {
-                return Err("Input tokens contain reserved empty-token sentinel u32::MAX.".into());
-            }
-            let s_lo = sampled_offsets[doc] as usize;
-            let s_hi = sampled_offsets[doc + 1] as usize;
-            let sampled = &sampled_flat_indices[s_lo..s_hi];
-            let mut s_pos = 0usize;
-            let mut prev_idx = 0i64;
-            let mut running_offset = 0i64;
-
-            for ngram_len in 1..=width {
-                if tokens.len() < ngram_len {
-                    break;
+            total_seen += match doc_samples.and_then(|s| s[doc].as_deref()) {
+                None => self.update_doc_full(tokens, shard_index, num_shards, &mut ng_buf)?,
+                Some(sampled) => {
+                    self.update_doc_sampled(tokens, sampled, shard_index, num_shards, &mut ng_buf)?
                 }
-                let count_of_len = (tokens.len() - ngram_len + 1) as i64;
-                let next_offset = running_offset + count_of_len;
-                while s_pos < sampled.len() && sampled[s_pos] < next_offset {
-                    let sampled_idx = sampled[s_pos];
-                    if sampled_idx < running_offset || sampled_idx < prev_idx {
-                        return Err(
-                            "sampled_flat_indices must be non-negative and sorted per document."
-                                .into(),
-                        );
-                    }
-                    prev_idx = sampled_idx;
-                    let doc_pos = (sampled_idx - running_offset) as usize;
-                    s_pos += 1;
-                    total_seen += 1;
-                    ng_buf[..ngram_len].copy_from_slice(&tokens[doc_pos..doc_pos + ngram_len]);
-                    ng_buf[ngram_len..].fill(EMPTY_TOKEN_VAL);
-                    let full_h = fnv1a_hash_u32_slice(&ng_buf);
-                    if num_shards > 1 && shard_of_hash(full_h, num_shards) != shard_index {
-                        continue;
-                    }
-                    self.apply_ngram(&ng_buf, full_h);
-                }
-                running_offset = next_offset;
-            }
-            if s_pos != sampled.len() {
-                return Err(
-                    "sampled_flat_indices contains an out-of-bounds or unsorted index.".into(),
-                );
-            }
+            };
         }
         Ok(total_seen)
     }
@@ -273,6 +354,9 @@ pub struct SpaceSavingEngine {
     max_ngram_length: usize,
     shards: Vec<SpaceSavingShard>,
     total_ngrams_seen: u64,
+    max_ngrams_per_document: Option<usize>,
+    random_seed: u64,
+    doc_counter: u64,
 }
 
 impl SpaceSavingEngine {
@@ -280,6 +364,8 @@ impl SpaceSavingEngine {
         max_ngram_length: usize,
         num_top_items: usize,
         num_shards: usize,
+        max_ngrams_per_document: Option<usize>,
+        random_seed: u64,
     ) -> Result<Self, String> {
         if max_ngram_length == 0 {
             return Err("`max_ngram_length` must be at least 1.".into());
@@ -306,6 +392,9 @@ impl SpaceSavingEngine {
             max_ngram_length,
             shards,
             total_ngrams_seen: 0,
+            max_ngrams_per_document,
+            random_seed,
+            doc_counter: 0,
         })
     }
 
@@ -313,42 +402,45 @@ impl SpaceSavingEngine {
         self.max_ngram_length
     }
 
-    pub fn update_batch(
-        &mut self,
-        flat_tokens: &[u32],
-        doc_offsets: &[i64],
-        sampled: Option<(&[i64], &[i64])>,
-    ) -> Result<(), String> {
+    pub fn update_batch(&mut self, flat_tokens: &[u32], doc_offsets: &[i64]) -> Result<(), String> {
+        let num_docs = doc_offsets.len().saturating_sub(1);
+        if num_docs == 0 {
+            return Ok(());
+        }
+        let start_doc_idx = self.doc_counter;
+        self.doc_counter += num_docs as u64;
+
+        let doc_samples: Option<Vec<Option<Vec<u64>>>> =
+            if let Some(cap) = self.max_ngrams_per_document {
+                if cap == 0 {
+                    return Ok(());
+                }
+                let width = self.max_ngram_length;
+                let seed = self.random_seed;
+                let samples = (0..num_docs)
+                    .into_par_iter()
+                    .map(|doc| {
+                        let len = (doc_offsets[doc + 1] - doc_offsets[doc]) as usize;
+                        let total = count_ngrams_in_document(len, width);
+                        sample_document_indices(total, cap, seed, start_doc_idx + doc as u64)
+                    })
+                    .collect();
+                Some(samples)
+            } else {
+                None
+            };
+        let samples_ref = doc_samples.as_deref();
+
         let num_shards = self.shards.len();
         let batch_seen = if num_shards == 1 {
-            match sampled {
-                None => self.shards[0].update_batch_full(flat_tokens, doc_offsets, 0, 1)?,
-                Some((s_idx, s_off)) => self.shards[0].update_batch_sampled(
-                    flat_tokens,
-                    doc_offsets,
-                    s_idx,
-                    s_off,
-                    0,
-                    1,
-                )?,
-            }
+            self.shards[0].update_batch(flat_tokens, doc_offsets, samples_ref, 0, 1)?
         } else {
             let results: Result<Vec<u64>, String> = self
                 .shards
                 .par_iter_mut()
                 .enumerate()
-                .map(|(shard_idx, shard)| match sampled {
-                    None => {
-                        shard.update_batch_full(flat_tokens, doc_offsets, shard_idx, num_shards)
-                    }
-                    Some((s_idx, s_off)) => shard.update_batch_sampled(
-                        flat_tokens,
-                        doc_offsets,
-                        s_idx,
-                        s_off,
-                        shard_idx,
-                        num_shards,
-                    ),
+                .map(|(shard_idx, shard)| {
+                    shard.update_batch(flat_tokens, doc_offsets, samples_ref, shard_idx, num_shards)
                 })
                 .collect();
             let seen_per_shard = results?;
@@ -465,10 +557,10 @@ mod tests {
 
     #[test]
     fn test_space_saving_basic_and_count_le_invariant() {
-        let mut engine = SpaceSavingEngine::new(2, 10, 1).unwrap();
+        let mut engine = SpaceSavingEngine::new(2, 10, 1, None, 0).unwrap();
         let tokens = [1u32, 2, 3, 1, 2, 4, 1, 2, 3, 5, 6, 7];
         let offsets = [0i64, 6, 12];
-        engine.update_batch(&tokens, &offsets, None).unwrap();
+        engine.update_batch(&tokens, &offsets).unwrap();
 
         // Verify count_le matches brute-force partition_point on the shard.
         let shard = &engine.shards[0];
@@ -487,10 +579,10 @@ mod tests {
 
     #[test]
     fn test_space_saving_eviction_and_reinsertion() {
-        let mut engine = SpaceSavingEngine::new(1, 2, 1).unwrap();
+        let mut engine = SpaceSavingEngine::new(1, 2, 1, None, 0).unwrap();
         let tokens = [1u32, 1, 2, 3, 2];
         let offsets = [0i64, 5];
-        engine.update_batch(&tokens, &offsets, None).unwrap();
+        engine.update_batch(&tokens, &offsets).unwrap();
         let (ngs, counts, seen, _) = engine.finish();
         assert_eq!(seen, 5);
         assert_eq!(ngs, vec![1, 2]);
@@ -500,20 +592,18 @@ mod tests {
     #[test]
     fn test_space_saving_sharded_matches_batch_invariance() {
         let tokens: Vec<u32> = (0..60).chain(0..60).chain(0..60).collect();
-        let mut single_batch = SpaceSavingEngine::new(2, 40, 3).unwrap();
+        let mut single_batch = SpaceSavingEngine::new(2, 40, 3, None, 0).unwrap();
         single_batch
-            .update_batch(&tokens, &[0, 60, 120, 180], None)
+            .update_batch(&tokens, &[0, 60, 120, 180])
             .unwrap();
 
-        let mut multi_batch = SpaceSavingEngine::new(2, 40, 3).unwrap();
+        let mut multi_batch = SpaceSavingEngine::new(2, 40, 3, None, 0).unwrap();
+        multi_batch.update_batch(&tokens[0..60], &[0, 60]).unwrap();
         multi_batch
-            .update_batch(&tokens[0..60], &[0, 60], None)
+            .update_batch(&tokens[60..120], &[0, 60])
             .unwrap();
         multi_batch
-            .update_batch(&tokens[60..120], &[0, 60], None)
-            .unwrap();
-        multi_batch
-            .update_batch(&tokens[120..180], &[0, 60], None)
+            .update_batch(&tokens[120..180], &[0, 60])
             .unwrap();
 
         assert_eq!(single_batch.finish(), multi_batch.finish());
@@ -533,7 +623,7 @@ mod tests {
     }
 
     #[test]
-    fn test_space_saving_sampled_updates_and_collisions() {
+    fn test_space_saving_native_sampling_and_collisions() {
         let mut shard = SpaceSavingShard::new(4, 2);
         // Synthetic collision: two different n-grams inserted with identical hash.
         shard.apply_ngram(&[10, 20], 0xdead_beef);
@@ -542,53 +632,29 @@ mod tests {
         assert_eq!(collisions, 1);
         assert_eq!(counts, &[1]);
 
-        // Sampled updates only count the sampled occurrences.
-        let mut engine = SpaceSavingEngine::new(2, 10, 2).unwrap();
-        let tokens = [1u32, 2, 3, 4];
-        let doc_offsets = [0i64, 4];
-        // For len 4, max_ngram_length=2: unigrams are indices 0..4, bigrams are 4..7.
-        // Pick unigram at 0 ([1, MAX]) and bigram at 5 ([2, 3]).
-        let sampled_idx = [0i64, 5];
-        let sampled_off = [0i64, 2];
-        engine
-            .update_batch(&tokens, &doc_offsets, Some((&sampled_idx, &sampled_off)))
-            .unwrap();
-        let (ngs, counts, seen, collisions) = engine.finish();
-        assert_eq!(seen, 2);
-        assert_eq!(collisions, 0);
-        assert_eq!(counts, vec![1, 1]);
-        assert_eq!(ngs.len(), 4);
+        // Native sampling is batch-boundary invariant and shard-count consistent when exact.
+        let tokens: Vec<u32> = (0..30).chain(10..40).collect();
+        let mut one_batch = SpaceSavingEngine::new(3, 500, 3, Some(5), 42).unwrap();
+        one_batch.update_batch(&tokens, &[0, 30, 60]).unwrap();
+
+        let mut two_batches = SpaceSavingEngine::new(3, 500, 3, Some(5), 42).unwrap();
+        two_batches.update_batch(&tokens[0..30], &[0, 30]).unwrap();
+        two_batches.update_batch(&tokens[30..60], &[0, 30]).unwrap();
+
+        let res_one = one_batch.finish();
+        let res_two = two_batches.finish();
+        assert_eq!(res_one, res_two);
+        assert_eq!(res_one.2, 10); // 5 sampled n-grams per document * 2 documents
     }
 
     #[test]
-    fn test_space_saving_rejects_invalid_sampled_indices() {
-        let tokens = [1u32, 2, 3, 4];
-        let doc_offsets = [0i64, 4];
-        let sampled_off = [0i64, 2];
-
-        // Negative index
-        let mut engine = SpaceSavingEngine::new(2, 10, 1).unwrap();
-        assert!(engine
-            .update_batch(&tokens, &doc_offsets, Some((&[-1, 0], &sampled_off)))
-            .is_err());
-
-        // Unsorted within same ngram_len bucket
-        let mut engine = SpaceSavingEngine::new(2, 10, 1).unwrap();
-        assert!(engine
-            .update_batch(&tokens, &doc_offsets, Some((&[2, 1], &sampled_off)))
-            .is_err());
-
-        // Unsorted across ngram_len buckets
-        let mut engine = SpaceSavingEngine::new(2, 10, 1).unwrap();
-        assert!(engine
-            .update_batch(&tokens, &doc_offsets, Some((&[5, 0], &sampled_off)))
-            .is_err());
-
-        // Out-of-bounds index (total ngrams for len 4, width 2 is 4 + 3 = 7)
-        let mut engine = SpaceSavingEngine::new(2, 10, 1).unwrap();
-        assert!(engine
-            .update_batch(&tokens, &doc_offsets, Some((&[0, 7], &sampled_off)))
-            .is_err());
+    fn test_floyd_sampling_distinct_sorted_and_in_bounds() {
+        let sample = sample_document_indices(1000, 300, 12345, 7).unwrap();
+        assert_eq!(sample.len(), 300);
+        assert!(sample.windows(2).all(|w| w[0] < w[1]));
+        assert!(*sample.last().unwrap() < 1000);
+        assert!(sample_document_indices(10, 10, 12345, 0).is_none());
+        assert_eq!(sample_document_indices(10, 0, 12345, 0), Some(Vec::new()));
     }
 
     #[test]

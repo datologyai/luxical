@@ -295,21 +295,30 @@ pub struct NativeSpaceSavingSummary {
 #[pymethods]
 impl NativeSpaceSavingSummary {
     #[new]
-    #[pyo3(signature = (max_ngram_length, num_top_items, num_shards=1))]
-    pub fn new(max_ngram_length: usize, num_top_items: usize, num_shards: usize) -> PyResult<Self> {
-        let engine = SpaceSavingEngine::new(max_ngram_length, num_top_items, num_shards)
-            .map_err(pyo3::exceptions::PyValueError::new_err)?;
+    #[pyo3(signature = (max_ngram_length, num_top_items, num_shards=1, max_ngrams_per_document=None, random_seed=0))]
+    pub fn new(
+        max_ngram_length: usize,
+        num_top_items: usize,
+        num_shards: usize,
+        max_ngrams_per_document: Option<usize>,
+        random_seed: u64,
+    ) -> PyResult<Self> {
+        let engine = SpaceSavingEngine::new(
+            max_ngram_length,
+            num_top_items,
+            num_shards,
+            max_ngrams_per_document,
+            random_seed,
+        )
+        .map_err(pyo3::exceptions::PyValueError::new_err)?;
         Ok(Self { engine })
     }
 
-    #[pyo3(signature = (flat_tokens, doc_offsets, sampled_flat_indices=None, sampled_offsets=None))]
     pub fn update_batch(
         &mut self,
         py: Python<'_>,
         flat_tokens: PyReadonlyArray1<'_, u32>,
         doc_offsets: PyReadonlyArray1<'_, i64>,
-        sampled_flat_indices: Option<PyReadonlyArray1<'_, i64>>,
-        sampled_offsets: Option<PyReadonlyArray1<'_, i64>>,
     ) -> PyResult<()> {
         let tokens = flat_tokens.as_slice().map_err(|_| {
             pyo3::exceptions::PyValueError::new_err("flat_tokens must be contiguous uint32.")
@@ -320,38 +329,7 @@ impl NativeSpaceSavingSummary {
         validate_offsets(offsets, tokens.len(), "doc_offsets")
             .map_err(pyo3::exceptions::PyValueError::new_err)?;
 
-        let sampled_slices = match (sampled_flat_indices.as_ref(), sampled_offsets.as_ref()) {
-            (None, None) => None,
-            (Some(s_idx), Some(s_off)) => {
-                let idx_s = s_idx.as_slice().map_err(|_| {
-                    pyo3::exceptions::PyValueError::new_err(
-                        "sampled_flat_indices must be contiguous int64.",
-                    )
-                })?;
-                let off_s = s_off.as_slice().map_err(|_| {
-                    pyo3::exceptions::PyValueError::new_err(
-                        "sampled_offsets must be contiguous int64.",
-                    )
-                })?;
-                validate_offsets(off_s, idx_s.len(), "sampled_offsets")
-                    .map_err(pyo3::exceptions::PyValueError::new_err)?;
-                if off_s.len() != offsets.len() {
-                    return Err(pyo3::exceptions::PyValueError::new_err(format!(
-                        "sampled_offsets length ({}) != doc_offsets length ({}).",
-                        off_s.len(),
-                        offsets.len()
-                    )));
-                }
-                Some((idx_s, off_s))
-            }
-            _ => {
-                return Err(pyo3::exceptions::PyValueError::new_err(
-                    "sampled_flat_indices and sampled_offsets must both be provided or both None.",
-                ));
-            }
-        };
-
-        py.allow_threads(|| self.engine.update_batch(tokens, offsets, sampled_slices))
+        py.allow_threads(|| self.engine.update_batch(tokens, offsets))
             .map_err(pyo3::exceptions::PyValueError::new_err)
     }
 

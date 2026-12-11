@@ -8,6 +8,7 @@ from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from itertools import chain
 from pathlib import Path
+import secrets
 from typing import Any, Generic, TypeVar
 
 import numpy as np
@@ -71,51 +72,6 @@ class NgramSummary(Generic[T_Token]):
                     np.asarray(npz["hash_collisions_skipped"]).item()
                 ),
             )
-
-
-def _count_ngrams_in_document(num_tokens: int, max_ngram_length: int) -> int:
-    total = 0
-    for ngram_length in range(1, max_ngram_length + 1):
-        total += max(num_tokens - ngram_length + 1, 0)
-    return total
-
-
-def _sample_ngram_indices(
-    rng: np.random.Generator,
-    num_tokens: int,
-    max_ngram_length: int,
-    max_ngrams_per_document: int,
-) -> NDArray[np.int64]:
-    """Choose which n-gram occurrences of one document to keep, in stream order."""
-    total_doc_ngrams = _count_ngrams_in_document(num_tokens, max_ngram_length)
-    if total_doc_ngrams <= max_ngrams_per_document:
-        return np.arange(total_doc_ngrams, dtype=np.int64)
-    return np.sort(
-        rng.choice(
-            total_doc_ngrams,
-            size=max_ngrams_per_document,
-            replace=False,
-        ).astype(np.int64, copy=False)
-    )
-
-
-def _sampled_indices_for_batch(
-    batch: list[NDArray[T_Token]],
-    rng: np.random.Generator,
-    max_ngram_length: int,
-    max_ngrams_per_document: int,
-) -> tuple[NDArray[np.int64], NDArray[np.int64]]:
-    """Sample each document once so every shard of the batch sees the same occurrences."""
-    parts: list[NDArray[np.int64]] = []
-    offsets = [0]
-    for document in batch:
-        indices = _sample_ngram_indices(
-            rng, len(document), max_ngram_length, max_ngrams_per_document
-        )
-        parts.append(indices)
-        offsets.append(offsets[-1] + int(indices.shape[0]))
-    flat_indices = np.concatenate(parts) if parts else np.empty(0, dtype=np.int64)
-    return flat_indices, np.asarray(offsets, dtype=np.int64)
 
 
 def _batch_documents_by_token_budget(
@@ -252,13 +208,19 @@ def space_saving_ngram_summary(
         [first_doc], tokenized_texts_iter
     )
     dtype = first_doc.dtype
-    rng = (
-        np.random.default_rng(random_seed)
-        if max_ngrams_per_document is not None
-        else None
+    seed_u64 = (
+        secrets.randbits(64)
+        if random_seed is None
+        else int(random_seed) & ((1 << 64) - 1)
     )
 
-    native = NativeSpaceSavingSummary(max_ngram_length, num_top_items, num_shards)
+    native = NativeSpaceSavingSummary(
+        max_ngram_length,
+        num_top_items,
+        num_shards,
+        max_ngrams_per_document,
+        seed_u64,
+    )
     for batch in _batch_documents_by_token_budget(
         docs_for_processing, SHARD_BATCH_TOKEN_BUDGET
     ):
@@ -274,17 +236,7 @@ def space_saving_ngram_summary(
         )
         _validate_u32_range(flat_raw, allow_empty_sentinel=False)
         flat_tokens = np.ascontiguousarray(flat_raw, dtype=np.uint32)
-
-        if max_ngrams_per_document is None:
-            native.update_batch(flat_tokens, document_offsets)
-        else:
-            assert rng is not None
-            sampled_flat_indices, sampled_offsets = _sampled_indices_for_batch(
-                batch, rng, max_ngram_length, max_ngrams_per_document
-            )
-            native.update_batch(
-                flat_tokens, document_offsets, sampled_flat_indices, sampled_offsets
-            )
+        native.update_batch(flat_tokens, document_offsets)
 
     ngrams_u32, counts, total_seen, collisions = native.finish()
     return NgramSummary(
