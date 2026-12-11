@@ -187,92 +187,105 @@ class LuxicalOneModel(PreTrainedModel):
     @classmethod
     def from_pretrained(  # type: ignore[override]
         cls,
-        pretrained_model_name_or_path,
-        *model_args,
+        pretrained_model_name_or_path: str | Path | None,
+        *model_args: Any,
+        config: LuxicalOneConfig | str | Path | None = None,
+        state_dict: dict[str, Tensor] | None = None,
         revision: str | None = None,
         cache_dir: str | Path | None = None,
         force_download: bool = False,
         proxies: dict[str, str] | None = None,
         token: str | bool | None = None,
         local_files_only: bool = False,
-        **kwargs,
-    ):
-        model = super().from_pretrained(
-            pretrained_model_name_or_path,
-            *model_args,
-            revision=revision,
-            cache_dir=cache_dir,
-            force_download=force_download,
-            proxies=proxies,
-            token=token,
-            local_files_only=local_files_only,
-            **kwargs,
-        )
-        if model._model is not None:
-            return model
+        subfolder: str = "",
+        **kwargs: Any,
+    ) -> LuxicalOneModel:
+        from safetensors.torch import load_file as load_safetensors
+        from transformers.utils import SAFE_WEIGHTS_NAME, cached_file
 
-        try:
-            from safetensors.torch import load_file as load_safetensors
-            from transformers.utils import SAFE_WEIGHTS_NAME, cached_file
-        except Exception:
-            return model
+        hub_kwargs: dict[str, Any] = {
+            "revision": revision,
+            "cache_dir": cache_dir,
+            "force_download": force_download,
+            "proxies": proxies,
+            "token": token,
+            "local_files_only": local_files_only,
+            "subfolder": subfolder,
+        }
+        non_none_hub_kwargs = {k: v for k, v in hub_kwargs.items() if v is not None}
 
-        def _resolve_hub_file(filename: str) -> str | None:
-            return cached_file(
+        if config is None:
+            if pretrained_model_name_or_path is None:
+                raise ValueError(
+                    "Either `pretrained_model_name_or_path` or `config` must be provided."
+                )
+            config = cls.config_class.from_pretrained(
                 pretrained_model_name_or_path,
-                filename,
-                revision=revision,
-                cache_dir=cache_dir,
-                force_download=force_download,
-                proxies=proxies,
-                token=token,
-                local_files_only=local_files_only,
+                **non_none_hub_kwargs,
+            )
+        elif isinstance(config, (str, Path)):
+            config = cls.config_class.from_pretrained(
+                config,
+                **non_none_hub_kwargs,
             )
 
-        weight_path = None
-        try:
-            weight_path = _resolve_hub_file(SAFE_WEIGHTS_NAME)
-        except Exception:
-            pass
+        if pretrained_model_name_or_path is not None:
+            config.name_or_path = str(pretrained_model_name_or_path)
 
-        if weight_path is None:
-            candidate = (
-                Path(pretrained_model_name_or_path) / DEFAULT_CHECKPOINT_FILENAME
+        def _resolve_file(filename: str) -> Path | None:
+            if pretrained_model_name_or_path is None:
+                return None
+            base = Path(pretrained_model_name_or_path)
+            local_candidate = (
+                (base / subfolder / filename) if subfolder else (base / filename)
             )
-            if candidate.exists():
-                weight_path = str(candidate)
-
-        if weight_path is not None:
-            state_dict = load_safetensors(weight_path)
-            tokenizer_path: Path | None = None
+            if local_candidate.is_file():
+                return local_candidate
             try:
-                resolved_tok = _resolve_hub_file(DEFAULT_TOKENIZER_FILENAME)
-                if resolved_tok is not None:
-                    tokenizer_path = Path(resolved_tok)
+                resolved = cached_file(
+                    pretrained_model_name_or_path,
+                    filename,
+                    **hub_kwargs,
+                )
             except Exception:
-                tokenizer_path = None
+                return None
+            return Path(resolved) if resolved is not None else None
 
-            if tokenizer_path is None:
-                sibling_tok = Path(weight_path).parent / DEFAULT_TOKENIZER_FILENAME
-                if sibling_tok.is_file():
-                    tokenizer_path = sibling_tok
+        weight_path: Path | None = None
+        if state_dict is None:
+            weight_path = _resolve_file(SAFE_WEIGHTS_NAME)
+            if weight_path is None and DEFAULT_CHECKPOINT_FILENAME != SAFE_WEIGHTS_NAME:
+                weight_path = _resolve_file(DEFAULT_CHECKPOINT_FILENAME)
+            if weight_path is None:
+                raise FileNotFoundError(
+                    f"Could not resolve `{DEFAULT_CHECKPOINT_FILENAME}` from "
+                    f"`{pretrained_model_name_or_path}`."
+                )
+            state_dict = load_safetensors(str(weight_path))
 
-            tokenizer_text: str | None = None
-            if _LUXICAL_AT_LEAST_V2:
-                if tokenizer_path is None or not tokenizer_path.is_file():
-                    raise FileNotFoundError(
-                        f"Expected `{DEFAULT_TOKENIZER_FILENAME}` beside {weight_path} "
-                        f"or in `{pretrained_model_name_or_path}`."
-                    )
-                tokenizer_text = tokenizer_path.read_text(encoding="utf-8")
-            elif tokenizer_path is not None and tokenizer_path.is_file():
-                tokenizer_text = tokenizer_path.read_text(encoding="utf-8")
+        tokenizer_path = _resolve_file(DEFAULT_TOKENIZER_FILENAME)
+        if tokenizer_path is None and weight_path is not None:
+            sibling_tok = weight_path.parent / DEFAULT_TOKENIZER_FILENAME
+            if sibling_tok.is_file():
+                tokenizer_path = sibling_tok
 
-            model._model = _deserialize_luxical_from_hf_state_dict(
-                state_dict,
-                tokenizer_text=tokenizer_text,
-            )
-            model.post_init()
+        tokenizer_text: str | None = None
+        if _LUXICAL_AT_LEAST_V2:
+            if tokenizer_path is None or not tokenizer_path.is_file():
+                raise FileNotFoundError(
+                    f"Expected `{DEFAULT_TOKENIZER_FILENAME}` beside {weight_path} "
+                    f"or in `{pretrained_model_name_or_path}`."
+                )
+            tokenizer_text = tokenizer_path.read_text(encoding="utf-8")
+        elif tokenizer_path is not None and tokenizer_path.is_file():
+            tokenizer_text = tokenizer_path.read_text(encoding="utf-8")
+
+        native_model = _deserialize_luxical_from_hf_state_dict(
+            state_dict,
+            tokenizer_text=tokenizer_text,
+        )
+        model = cls(config=config, model=native_model)
+        model.eval()
         return model
 
     def __init__(
@@ -284,6 +297,30 @@ class LuxicalOneModel(PreTrainedModel):
         self._model = model
         super().__init__(config)
         self.post_init()
+
+    @property
+    def device(self) -> torch.device:
+        dense = getattr(self._model, "dense_projector", None)
+        if isinstance(dense, torch.nn.Module):
+            first_param = next(dense.parameters(), None)
+            if first_param is not None:
+                return first_param.device
+        first_param = next(self.parameters(), None)
+        return first_param.device if first_param is not None else torch.device("cpu")
+
+    @property
+    def dtype(self) -> torch.dtype:
+        dense = getattr(self._model, "dense_projector", None)
+        if isinstance(dense, torch.nn.Module):
+            first_param = next(
+                (p for p in dense.parameters() if p.is_floating_point()), None
+            )
+            if first_param is not None:
+                return first_param.dtype
+        first_param = next(
+            (p for p in self.parameters() if p.is_floating_point()), None
+        )
+        return first_param.dtype if first_param is not None else torch.float32
 
     def post_init(self) -> None:
         super().post_init()
