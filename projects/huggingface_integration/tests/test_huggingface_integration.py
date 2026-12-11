@@ -13,6 +13,8 @@ from luxical.ngrams import NgramSummary
 from luxical.sparse_to_dense import EmbeddingTierSpec
 from luxical.thermal import ThermalEmbeddingLayout, combine_thermal_bands
 from projects.huggingface_integration.luxical_hf_wrapper import (
+    LuxicalOneConfig,
+    LuxicalOneModel,
     export_to_huggingface,
     load_from_huggingface,
 )
@@ -143,3 +145,23 @@ def test_huggingface_export_records_tiered_v4_config_metadata(tmp_path: Path) ->
     )
     reloaded = load_from_huggingface(export_dir)
     assert reloaded.dense_projector.embedding_tiers == tiers
+
+
+def test_huggingface_wrapper_device_and_dtype_without_registered_params(
+    tmp_path: Path,
+) -> None:
+    empty = LuxicalOneModel(LuxicalOneConfig())
+    assert empty.device == torch.device("cpu")
+    assert empty.dtype == torch.float32
+
+    model = create_test_model()
+    export_dir = export_to_huggingface(model, tmp_path / "hf_device_test")
+    loaded = LuxicalOneModel.from_pretrained(export_dir)
+    assert loaded.device == torch.device("cpu")
+    assert loaded.dtype == torch.float32
+    np.testing.assert_allclose(
+        loaded(["luxical sparse runtime"]).embeddings.cpu().numpy(),
+        model.batch_embed_texts(["luxical sparse runtime"]),
+        rtol=1e-5,
+        atol=1e-6,
+    )
