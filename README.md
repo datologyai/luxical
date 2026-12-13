@@ -442,6 +442,13 @@ just publish-wheel-luxical
 
 ## Release Notes
 
+### v2.1.0rc1 — 2026-12-12
+
+- **All-in-one Rust + Python package (`luxical._native`)**: Subsumes `arrow-tokenize` directly into `luxical` as a single `maturin` (`cp311-abi3`) wheel covering Python 3.11–3.14.
+- **Fused Rayon featurization & tiered CSR sharding**: Combines tokenization, 64-bit FNV-1a open-addressing vocabulary lookup, TF-IDF L2 normalization, and parallel tiered CSR sharding in native Rust (`NativeFeaturizer`), yielding ~3.5–5× faster end-to-end CPU embedding and ~20× faster model loading.
+- **Rust Space-Saving n-gram summarization & merging**: Ports `space_saving_ngram_summary` (with O(1) small-count indexing, Rayon sharding, and parallel Floyd O(k) per-document sampling) and `merge_summaries` into `luxical._native`; retires `capacity_limited_ngram_summary`.
+- **Full `numba` / `llvmlite` removal**: Eliminates `numba` and `llvmlite` from `luxical`'s dependencies and runtime (zero JIT cold-start penalty).
+
 ### v2.0.0 — 2026-12-14
 
 Luxical 2.0 is a major release and structural refresh of the library compared to

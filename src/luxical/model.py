@@ -23,6 +23,9 @@ from luxical.thermal import ThermalEmbeddingLayout, combine_thermal_bands
 from luxical.tokenization import ArrowTokenizer
 
 
+TextInput = pa.StringArray | pa.LargeStringArray | pa.ChunkedArray | Sequence[str]
+
+
 @dataclass(frozen=True)
 class LuxicalEmbeddingModel:
     """
@@ -94,8 +97,13 @@ class LuxicalEmbeddingModel:
 
     def tokenize(
         self,
-        texts: pa.StringArray | pa.LargeStringArray | Sequence[str],
+        texts: TextInput,
     ) -> Sequence[NDArray[np.uint32]]:
+        """Tokenize texts into token-ID arrays.
+
+        PyArrow arrays (``StringArray``, ``LargeStringArray``, ``ChunkedArray``) handle
+        null entries cleanly; Python sequences must contain non-null ``str`` values.
+        """
         token_array = self.tokenizer.tokenize(texts, add_special_tokens=False)
         return token_array.to_numpy(zero_copy_only=False)
 
@@ -115,9 +123,13 @@ class LuxicalEmbeddingModel:
 
     def featurize_texts_to_sharded_csr(
         self,
-        texts: pa.StringArray | pa.LargeStringArray | Sequence[str],
+        texts: TextInput,
     ) -> ShardedCsrBatch:
-        """Fused Rust tokenization, n-gram TF-IDF, and tier sharding."""
+        """Fused Rust tokenization, n-gram TF-IDF, and tier sharding.
+
+        PyArrow arrays handle null entries cleanly; Python sequences must contain
+        non-null ``str`` values.
+        """
         native_out = (
             self.lexical_feature_extractor.native_featurizer.texts_to_sharded_csr(
                 self.tokenizer,
@@ -172,8 +184,13 @@ class LuxicalEmbeddingModel:
 
     def embed_texts(
         self,
-        texts: pa.StringArray | pa.LargeStringArray | Sequence[str],
+        texts: TextInput,
     ) -> Tensor:
+        """Embed texts into a dense tensor.
+
+        PyArrow arrays handle null entries cleanly; Python sequences must contain
+        non-null ``str`` values.
+        """
         sharded = self.featurize_texts_to_sharded_csr(texts)
         sharded = sharded.to(self.dense_projector.device)
         return self.project_sparse_to_dense(sharded)
@@ -181,12 +198,16 @@ class LuxicalEmbeddingModel:
     @torch.inference_mode()
     def batch_embed_texts(
         self,
-        texts: pa.StringArray | pa.LargeStringArray | Sequence[str],
+        texts: TextInput,
         batch_size: int = 4096,
         progress_bars: bool = False,
         out: NDArray[np.float32] | None = None,
     ) -> NDArray[np.float32]:
-        """Embed a batch of texts with the full Luxical pipeline and return a NumPy array."""
+        """Embed a batch of texts with the full Luxical pipeline and return a NumPy array.
+
+        PyArrow arrays (``StringArray``, ``LargeStringArray``, ``ChunkedArray``) handle
+        null entries cleanly; Python sequences must contain non-null ``str`` values.
+        """
         if batch_size < 1:
             raise ValueError("batch_size must be >= 1.")
         num_texts = len(texts)

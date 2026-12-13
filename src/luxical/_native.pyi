@@ -17,12 +17,14 @@ ShardedCsrTuple = tuple[
     list[int],
 ]
 
+TextInput = pa.StringArray | pa.LargeStringArray | pa.ChunkedArray | Sequence[str]
+
 class ArrowTokenizer:
     def __init__(self, json_content: str) -> None: ...
     def to_str(self) -> str: ...
     def tokenize(
         self,
-        texts: pa.StringArray | pa.LargeStringArray | Sequence[str],
+        texts: TextInput,
         add_special_tokens: bool = True,
     ) -> pa.LargeListArray: ...
 
@@ -51,7 +53,7 @@ class NativeFeaturizer:
     def texts_to_sharded_csr(
         self,
         tokenizer: ArrowTokenizer,
-        texts: pa.StringArray | pa.LargeStringArray | Sequence[str],
+        texts: TextInput,
         tier_specs: Sequence[TierSpecTuple],
         add_special_tokens: bool = False,
     ) -> ShardedCsrTuple: ...

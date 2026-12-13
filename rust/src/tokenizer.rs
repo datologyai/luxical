@@ -9,8 +9,8 @@ use rayon::prelude::*;
 use tokenizers::pipeline::{EncodeOptions, Tokenizer};
 use tokenizers::{canonicalize_str, from_json, to_json};
 
-/// Owned text batch extracted from either a PyArrow `StringArray`/`LargeStringArray`
-/// or a Python `Sequence[str]`, safe to process across Rayon threads with GIL released.
+/// Owned text batch extracted from a PyArrow `StringArray`, `LargeStringArray`, `ChunkedArray`,
+/// or a Python `Sequence[str]` (non-null strings), safe to process across Rayon threads with GIL released.
 pub enum TextBatch {
     ArrowString(StringArray),
     ArrowLargeString(LargeStringArray),
@@ -18,31 +18,41 @@ pub enum TextBatch {
 }
 
 impl TextBatch {
+    fn from_arrow_array(obj: &Bound<'_, PyAny>) -> PyResult<Self> {
+        let array_data = ArrayData::from_pyarrow_bound(obj)?;
+        let array = arrow_array::make_array(array_data);
+        if let Some(sa) = array.as_any().downcast_ref::<StringArray>() {
+            return Ok(TextBatch::ArrowString(sa.clone()));
+        }
+        if let Some(sa) = array.as_any().downcast_ref::<LargeStringArray>() {
+            return Ok(TextBatch::ArrowLargeString(sa.clone()));
+        }
+        Err(pyo3::exceptions::PyTypeError::new_err(
+            "Expected a pyarrow StringArray, LargeStringArray, ChunkedArray of strings, or Sequence[str].",
+        ))
+    }
+
     pub fn from_py(texts: &Bound<'_, PyAny>) -> PyResult<Self> {
         // Fast path: PyArrow array (supports both StringArray and LargeStringArray).
         if texts.hasattr("__arrow_c_array__")? || texts.hasattr("_export_to_c")? {
-            let array_data = ArrayData::from_pyarrow_bound(texts)?;
-            let array = arrow_array::make_array(array_data);
-            if let Some(sa) = array.as_any().downcast_ref::<StringArray>() {
-                return Ok(TextBatch::ArrowString(sa.clone()));
-            }
-            if let Some(sa) = array.as_any().downcast_ref::<LargeStringArray>() {
-                return Ok(TextBatch::ArrowLargeString(sa.clone()));
-            }
-            return Err(pyo3::exceptions::PyTypeError::new_err(
-                "Expected a pyarrow StringArray, LargeStringArray, or Sequence[str].",
-            ));
+            return Self::from_arrow_array(texts);
+        }
+
+        // PyArrow ChunkedArray (exposes __arrow_c_stream__ and combine_chunks()).
+        if texts.hasattr("combine_chunks")? && texts.hasattr("__arrow_c_stream__")? {
+            let combined = texts.call_method0("combine_chunks")?;
+            return Self::from_arrow_array(&combined);
         }
 
         // Direct Python Sequence[str] extraction into one contiguous buffer (no Arrow round-trip).
         if texts.is_instance_of::<PyString>() || texts.is_instance_of::<PyBytes>() {
             return Err(pyo3::exceptions::PyTypeError::new_err(
-                "Expected a pyarrow StringArray, LargeStringArray, or Sequence[str], not str/bytes.",
+                "Expected a pyarrow StringArray, LargeStringArray, ChunkedArray, or Sequence[str], not str/bytes.",
             ));
         }
         let seq = texts.downcast::<PySequence>().map_err(|_| {
             pyo3::exceptions::PyTypeError::new_err(
-                "Expected a pyarrow StringArray, LargeStringArray, or Sequence[str].",
+                "Expected a pyarrow StringArray, LargeStringArray, ChunkedArray, or Sequence[str].",
             )
         })?;
         let n = seq.len()?;
@@ -51,7 +61,11 @@ impl TextBatch {
         let mut data = String::with_capacity(n.saturating_mul(64));
         for i in 0..n {
             let item = seq.get_item(i)?;
-            let s: pyo3::pybacked::PyBackedStr = item.extract()?;
+            let s: pyo3::pybacked::PyBackedStr = item.extract().map_err(|_| {
+                pyo3::exceptions::PyTypeError::new_err(
+                    "Python sequence elements must be non-null str (use a PyArrow array for nullable strings).",
+                )
+            })?;
             data.push_str(&s);
             offsets.push(data.len());
         }

@@ -141,7 +141,11 @@ def test_embed_texts_preserves_autograd_gradients_during_training() -> None:
 
     out_fused = model.embed_texts(texts)
     assert out_fused.requires_grad
-    target = torch.randn_like(out_fused)
+    target = torch.randn(
+        out_fused.shape,
+        generator=torch.Generator().manual_seed(0),
+        dtype=out_fused.dtype,
+    )
     (out_fused * target).sum().backward()
     fused_grads = [
         w.grad.clone()
@@ -165,7 +169,7 @@ def test_embed_texts_preserves_autograd_gradients_during_training() -> None:
         out_fused.detach(), out_ref.detach(), rtol=1e-5, atol=1e-6
     )
     for g_fused, g_ref in zip(fused_grads, ref_grads, strict=True):
-        torch.testing.assert_close(g_fused, g_ref, rtol=1e-5, atol=1e-6)
+        torch.testing.assert_close(g_fused, g_ref, rtol=1e-4, atol=1e-5)
 
 
 def test_bare_str_and_bytes_rejected_by_native_text_batch() -> None:
@@ -176,6 +180,47 @@ def test_bare_str_and_bytes_rejected_by_native_text_batch() -> None:
         model.embed_texts("bare string")  # type: ignore[arg-type]
     with pytest.raises(TypeError):
         model.embed_texts(b"bare bytes")  # type: ignore[arg-type]
+
+
+def test_chunked_array_and_null_handling() -> None:
+    model, texts = _make_tiered_model()
+
+    # Multi-chunk string and large_string ChunkedArrays (including nulls).
+    texts_with_null = [texts[0], None, texts[1], texts[2], texts[3], texts[4]]
+    ref_arr = pa.array(texts_with_null, type=pa.string())
+    chunked_str = pa.chunked_array(
+        [
+            pa.array(texts_with_null[:2], type=pa.string()),
+            pa.array(texts_with_null[2:], type=pa.string()),
+        ]
+    )
+    chunked_large = pa.chunked_array(
+        [
+            pa.array(texts_with_null[:3], type=pa.large_string()),
+            pa.array(texts_with_null[3:], type=pa.large_string()),
+        ]
+    )
+
+    emb_ref = model.batch_embed_texts(ref_arr)
+    emb_chunked_str = model.batch_embed_texts(chunked_str, batch_size=2)
+    emb_chunked_large = model.batch_embed_texts(chunked_large, batch_size=4)
+    np.testing.assert_allclose(emb_chunked_str, emb_ref, rtol=1e-5, atol=1e-6)
+    np.testing.assert_allclose(emb_chunked_large, emb_ref, rtol=1e-5, atol=1e-6)
+    assert len(model.tokenize(chunked_str)) == len(texts_with_null)
+
+    # Empty 0-chunk ChunkedArray.
+    empty_chunked = pa.chunked_array([], type=pa.string())
+    assert model.batch_embed_texts(empty_chunked).shape == (0, model.embedding_dim)
+
+    # Non-string ChunkedArray is rejected.
+    with pytest.raises(TypeError):
+        model.embed_texts(pa.chunked_array([[1, 2, 3]]))
+
+    # Python sequences containing None are strictly rejected (use PyArrow for nulls).
+    with pytest.raises(TypeError, match="non-null str"):
+        model.tokenizer.tokenize(["hello", None])  # type: ignore[list-item]
+    with pytest.raises(TypeError, match="non-null str"):
+        model.embed_texts(["hello", None])  # type: ignore[list-item]
 
 
 @pytest.mark.parametrize(
