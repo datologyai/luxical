@@ -8,7 +8,7 @@
 
 Fast lexical embeddings built on token counts, TF–IDF, and compact sparse‑to‑dense MLPs.
 
-Read the full story in our [Luxical 2.0 blog post](https://www.datologyai.com/blog/luxical-two) and technical report *(arXiv link coming soon)*. For background on the original English-only v1 release, see the [Luxical-One blog post](https://www.datologyai.com/blog/introducing-luxical-embeddings) and [Luxical-One model](https://huggingface.co/DatologyAI/luxical-one).
+Read the full story in our [Luxical 2.0 blog post](https://www.datologyai.com/blog/luxical-two) and [technical report](https://arxiv.org/abs/2612.17639). For background on the original English-only v1 release, see the [Luxical-One blog post](https://www.datologyai.com/blog/introducing-luxical-embeddings) and [Luxical-One model](https://huggingface.co/DatologyAI/luxical-one).
 
 > :fast_forward: For the ***Quickest*** Start, check out our Luxical-Two models on HuggingFace (Apache-2.0):
 > - [Luxical-Two](https://huggingface.co/DatologyAI/luxical-two) — general-purpose multilingual, code, and prose embeddings (`256d`)
