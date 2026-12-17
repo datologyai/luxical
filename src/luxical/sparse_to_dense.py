@@ -11,7 +11,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 from numpy.typing import NDArray
 
-from luxical._native import shard_csr_tiers
+from luxical._native import embedding_bag_u8_cpu, shard_csr_tiers
+from luxical._triton_u8 import embedding_bag_u8_cuda
 from luxical.misc_utils import l2_normalize
 
 if TYPE_CHECKING:
@@ -239,6 +240,94 @@ def shard_csr(
     )
 
 
+def quantize_rows_asymmetric_u8(
+    weight_v_by_d: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Quantize a ``(V, D)`` float weight matrix to per-row asymmetric ``uint8``.
+
+    Each row ``i`` satisfies ``W[i] ≈ qweight[i].float() * scales[i] + biases[i]``.
+    """
+    if weight_v_by_d.ndim != 2:
+        raise ValueError(
+            f"Expected 2D weight tensor, got shape {tuple(weight_v_by_d.shape)}."
+        )
+    w = weight_v_by_d.detach().to(dtype=torch.float32)
+    row_min = w.amin(dim=1)
+    row_max = w.amax(dim=1)
+    span = row_max - row_min
+    scales = (span / 255.0).contiguous()
+    biases = row_min.contiguous()
+    inv_scale = torch.where(
+        span > 0.0,
+        255.0 / span.clamp(min=1e-30),
+        torch.zeros_like(span),
+    )
+    qweight = (
+        torch.round((w - biases.unsqueeze(1)) * inv_scale.unsqueeze(1))
+        .clamp_(0.0, 255.0)
+        .to(dtype=torch.uint8)
+        .contiguous()
+    )
+    return qweight, scales, biases
+
+
+def dequantize_rows_asymmetric_u8(
+    qweight: torch.Tensor,
+    scales: torch.Tensor,
+    biases: torch.Tensor,
+) -> torch.Tensor:
+    """Dequantize per-row asymmetric ``uint8`` weights back to ``float32``."""
+    return qweight.to(dtype=torch.float32) * scales.unsqueeze(1) + biases.unsqueeze(1)
+
+
+def _prepare_float_tier_weight(
+    layer: torch.Tensor, target_dtype: torch.dtype | None
+) -> torch.Tensor:
+    transposed = layer.T
+    dtype = target_dtype if target_dtype is not None else transposed.dtype
+    if transposed.dtype != dtype:
+        return transposed.to(dtype=dtype).contiguous()
+    if not transposed.is_contiguous():
+        return transposed.contiguous()
+    # 1xN or Nx1 views share underlying (possibly mmap'd) storage.
+    return transposed.clone()
+
+
+def _prepare_quantized_tier(
+    layer: torch.Tensor,
+    spec: EmbeddingTierSpec,
+    scale: torch.Tensor | None,
+    bias: torch.Tensor | None,
+    tier_index: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    transposed = layer.T
+    if scale is None or bias is None:
+        return quantize_rows_asymmetric_u8(transposed)
+    if layer.dtype != torch.uint8:
+        raise ValueError(
+            f"Pre-quantized tier {tier_index} weight must have dtype uint8, got {layer.dtype}."
+        )
+    qweight = transposed.contiguous().clone()
+    scales = (
+        scale.detach()
+        .to(device=qweight.device, dtype=torch.float32)
+        .contiguous()
+        .clone()
+    )
+    biases = (
+        bias.detach()
+        .to(device=qweight.device, dtype=torch.float32)
+        .contiguous()
+        .clone()
+    )
+    if scales.shape != (spec.vocab_size,) or biases.shape != (spec.vocab_size,):
+        raise ValueError(
+            f"Tier {tier_index} scale/bias shape must be {(spec.vocab_size,)}, "
+            f"got {tuple(scales.shape)} and {tuple(biases.shape)}."
+        )
+    return qweight, scales, biases
+
+
 class SparseTieredEmbeddingBag(nn.Module):
     """Frequency-tiered, modulo-sharded ``EmbeddingBag`` mapping ``V`` sparse features to ``D_0`` dims."""
 
@@ -246,17 +335,32 @@ class SparseTieredEmbeddingBag(nn.Module):
         self,
         tier_layers: Sequence[torch.Tensor],
         embedding_tiers: Sequence[EmbeddingTierSpec],
+        *,
+        weight_dtype: torch.dtype | None = None,
+        tier_scales: Sequence[torch.Tensor] | None = None,
+        tier_biases: Sequence[torch.Tensor] | None = None,
     ) -> None:
         super().__init__()
         if not embedding_tiers or len(tier_layers) != len(embedding_tiers):
             raise ValueError(
                 "tier_layers and embedding_tiers must be non-empty and match in length."
             )
+        if (tier_scales is None) != (tier_biases is None):
+            raise ValueError(
+                "tier_scales and tier_biases must either both be provided or both be None."
+            )
+        if tier_scales is not None and len(tier_scales) != len(embedding_tiers):
+            raise ValueError(
+                "tier_scales and tier_biases must match embedding_tiers in length."
+            )
+
+        quantized = weight_dtype == torch.uint8 or tier_scales is not None
+        if quantized and weight_dtype not in (None, torch.uint8):
+            raise ValueError(
+                f"Cannot pass pre-quantized tier_scales/tier_biases with weight_dtype={weight_dtype}."
+            )
 
         specs = tuple(embedding_tiers)
-        col_slices: list[tuple[int, int]] = []
-        cursor = 0
-        params: list[nn.Parameter] = []
         for t, (layer, spec) in enumerate(zip(tier_layers, specs, strict=True)):
             if layer.ndim != 2 or tuple(layer.shape) != (
                 spec.embedding_dim,
@@ -265,15 +369,70 @@ class SparseTieredEmbeddingBag(nn.Module):
                 raise ValueError(
                     f"Tier {t} layer shape {tuple(layer.shape)} != {(spec.embedding_dim, spec.vocab_size)}."
                 )
-            params.append(nn.Parameter(layer.T.contiguous()))
-            col_slices.append((cursor, cursor + spec.output_dim))
-            cursor += spec.output_dim
 
         self.tier_specs: tuple[EmbeddingTierSpec, ...] = specs
-        self.tier_weights = nn.ParameterList(params)
+        col_slices: list[tuple[int, int]] = []
+        cursor = 0
+        for spec in specs:
+            col_slices.append((cursor, cursor + spec.output_dim))
+            cursor += spec.output_dim
         self._col_slices: tuple[tuple[int, int], ...] = tuple(col_slices)
         self._num_embeddings = sum(s.vocab_size for s in specs)
         self._output_dim = cursor
+
+        if quantized:
+            self.tier_weights = nn.ParameterList()
+            for t, (layer, spec) in enumerate(zip(tier_layers, specs, strict=True)):
+                sc = tier_scales[t] if tier_scales is not None else None
+                bi = tier_biases[t] if tier_biases is not None else None
+                qweight, scales, biases = _prepare_quantized_tier(
+                    layer, spec, sc, bi, t
+                )
+                self.register_buffer(f"tier_qweight_{t}", qweight)
+                self.register_buffer(f"tier_scale_{t}", scales)
+                self.register_buffer(f"tier_bias_{t}", biases)
+            self.training = False
+        else:
+            self.tier_weights = nn.ParameterList(
+                [
+                    nn.Parameter(_prepare_float_tier_weight(layer, weight_dtype))
+                    for layer in tier_layers
+                ]
+            )
+
+    @property
+    def weight_dtype(self) -> torch.dtype:
+        if len(self.tier_weights) > 0:
+            return self.tier_weights[0].dtype
+        return self.tier_qweights[0].dtype
+
+    @property
+    def is_quantized(self) -> bool:
+        return self.weight_dtype == torch.uint8
+
+    @property
+    def tier_qweights(self) -> tuple[torch.Tensor, ...]:
+        if len(self.tier_weights) > 0:
+            return ()
+        return tuple(
+            getattr(self, f"tier_qweight_{t}") for t in range(len(self.tier_specs))
+        )
+
+    @property
+    def tier_scales(self) -> tuple[torch.Tensor, ...]:
+        if len(self.tier_weights) > 0:
+            return ()
+        return tuple(
+            getattr(self, f"tier_scale_{t}") for t in range(len(self.tier_specs))
+        )
+
+    @property
+    def tier_biases(self) -> tuple[torch.Tensor, ...]:
+        if len(self.tier_weights) > 0:
+            return ()
+        return tuple(
+            getattr(self, f"tier_bias_{t}") for t in range(len(self.tier_specs))
+        )
 
     @property
     def num_embeddings(self) -> int:
@@ -285,19 +444,66 @@ class SparseTieredEmbeddingBag(nn.Module):
 
     @property
     def device(self) -> torch.device:
+        if self.is_quantized:
+            return self.tier_qweights[0].device
         return self.tier_weights[0].device
+
+    def train(self, mode: bool = True) -> SparseTieredEmbeddingBag:
+        if mode and self.is_quantized:
+            raise RuntimeError(
+                "Quantized SparseTieredEmbeddingBag is inference-only and does not support train(True)."
+            )
+        return super().train(mode)
 
     def tier_layers_logical(self) -> list[torch.Tensor]:
         """Return per-tier weight views in logical ``(embedding_dim, vocab_size)`` layout."""
+        if self.is_quantized:
+            return [q.T for q in self.tier_qweights]
         return [w.T for w in self.tier_weights]
 
+    def quantize_uint8(self) -> SparseTieredEmbeddingBag:
+        """Return an inference-only asymmetric ``uint8`` copy of this embedding bag."""
+        if self.is_quantized:
+            return SparseTieredEmbeddingBag(
+                tier_layers=self.tier_layers_logical(),
+                embedding_tiers=self.tier_specs,
+                tier_scales=self.tier_scales,
+                tier_biases=self.tier_biases,
+            )
+        return SparseTieredEmbeddingBag(
+            tier_layers=[w.detach().T for w in self.tier_weights],
+            embedding_tiers=self.tier_specs,
+            weight_dtype=torch.uint8,
+        )
+
+    def dequantize(
+        self, dtype: torch.dtype = torch.float32
+    ) -> SparseTieredEmbeddingBag:
+        """Return a floating-point copy of this embedding bag."""
+        if not self.is_quantized:
+            return SparseTieredEmbeddingBag(
+                tier_layers=[w.detach().T for w in self.tier_weights],
+                embedding_tiers=self.tier_specs,
+                weight_dtype=dtype,
+            )
+        float_tiers = [
+            dequantize_rows_asymmetric_u8(q, s, b).T.contiguous()
+            for q, s, b in zip(
+                self.tier_qweights, self.tier_scales, self.tier_biases, strict=True
+            )
+        ]
+        return SparseTieredEmbeddingBag(
+            tier_layers=float_tiers,
+            embedding_tiers=self.tier_specs,
+            weight_dtype=dtype,
+        )
+
     @staticmethod
-    def _bag_forward(
-        weight: torch.Tensor,
-        batch_size: int,
+    def _validate_tier_batch(
+        device: torch.device,
         tier_batch: TierCsrBatch,
         spec: EmbeddingTierSpec,
-    ) -> torch.Tensor:
+    ) -> None:
         if tier_batch.vocab_size != spec.vocab_size:
             raise ValueError(
                 f"Expected tier vocab_size {spec.vocab_size}, got {tier_batch.vocab_size}."
@@ -306,19 +512,62 @@ class SparseTieredEmbeddingBag(nn.Module):
             raise ValueError(
                 f"Expected {spec.num_shards} embedding shards, got {tier_batch.num_shards}."
             )
-        if tier_batch.device != weight.device:
+        if tier_batch.device != device:
             raise ValueError(
                 "Sharded input batch and network weights must be on the same device."
             )
-        out = F.embedding_bag(
-            tier_batch.indices,
-            weight,
-            tier_batch.offsets,
-            mode="sum",
-            per_sample_weights=tier_batch.values.to(dtype=weight.dtype),
-            include_last_offset=True,
+
+    def _forward_tier(
+        self,
+        tier_index: int,
+        batch_size: int,
+        tier_batch: TierCsrBatch,
+        spec: EmbeddingTierSpec,
+    ) -> torch.Tensor:
+        if not self.is_quantized:
+            weight = self.tier_weights[tier_index]
+            self._validate_tier_batch(weight.device, tier_batch, spec)
+            out = F.embedding_bag(
+                tier_batch.indices,
+                weight,
+                tier_batch.offsets,
+                mode="sum",
+                per_sample_weights=tier_batch.values.to(dtype=weight.dtype),
+                include_last_offset=True,
+            )
+            return out.view(batch_size, spec.output_dim)
+
+        qweight: torch.Tensor = getattr(self, f"tier_qweight_{tier_index}")
+        scales: torch.Tensor = getattr(self, f"tier_scale_{tier_index}")
+        biases: torch.Tensor = getattr(self, f"tier_bias_{tier_index}")
+        self._validate_tier_batch(qweight.device, tier_batch, spec)
+        if tier_batch.values.requires_grad:
+            raise RuntimeError(
+                "Quantized SparseTieredEmbeddingBag does not support autograd."
+            )
+        if qweight.device.type == "cpu":
+            out_np = embedding_bag_u8_cpu(
+                qweight.contiguous().numpy(),
+                scales.contiguous().numpy(),
+                biases.contiguous().numpy(),
+                tier_batch.indices.to(dtype=torch.int64).contiguous().numpy(),
+                tier_batch.offsets.to(dtype=torch.int64).contiguous().numpy(),
+                tier_batch.values.to(dtype=torch.float32).contiguous().numpy(),
+            )
+            return torch.from_numpy(out_np).view(batch_size, spec.output_dim)
+        if qweight.device.type == "cuda":
+            out = embedding_bag_u8_cuda(
+                qweight,
+                scales,
+                biases,
+                tier_batch.indices,
+                tier_batch.offsets,
+                tier_batch.values,
+            )
+            return out.view(batch_size, spec.output_dim)
+        raise NotImplementedError(
+            f"Quantized uint8 EmbeddingBag is supported on CPU and CUDA only, got {qweight.device}."
         )
-        return out.view(batch_size, spec.output_dim)
 
     def forward(self, batch: ShardedCsrBatch) -> torch.Tensor:
         if batch.vocab_size != self._num_embeddings:
@@ -330,26 +579,19 @@ class SparseTieredEmbeddingBag(nn.Module):
                 f"Expected {len(self.tier_specs)} tier batches, got {len(batch.tiers)}."
             )
         if len(self.tier_specs) == 1:
-            return self._bag_forward(
-                self.tier_weights[0],
-                batch.batch_size,
-                batch.tiers[0],
-                self.tier_specs[0],
+            return self._forward_tier(
+                0, batch.batch_size, batch.tiers[0], self.tier_specs[0]
             )
-        w0 = self.tier_weights[0]
+        out_dtype = torch.float32 if self.is_quantized else self.weight_dtype
         out = torch.empty(
-            (batch.batch_size, self._output_dim), dtype=w0.dtype, device=w0.device
+            (batch.batch_size, self._output_dim),
+            dtype=out_dtype,
+            device=self.device,
         )
-        for weight, tier_batch, spec, (c0, c1) in zip(
-            self.tier_weights,
-            batch.tiers,
-            self.tier_specs,
-            self._col_slices,
-            strict=True,
+        for t, (tier_batch, spec, (c0, c1)) in enumerate(
+            zip(batch.tiers, self.tier_specs, self._col_slices, strict=True)
         ):
-            out[:, c0:c1] = self._bag_forward(
-                weight, batch.batch_size, tier_batch, spec
-            )
+            out[:, c0:c1] = self._forward_tier(t, batch.batch_size, tier_batch, spec)
         return out
 
 
@@ -377,6 +619,9 @@ class SparseToDenseNetwork(nn.Module):
         tier_layers: Sequence[torch.Tensor | NDArray[np.float32]],
         dense_layers: Sequence[torch.Tensor | NDArray[np.float32]],
         _legacy_embedding_relu: bool = False,
+        embedding_bag_dtype: torch.dtype | None = None,
+        tier_scales: Sequence[torch.Tensor] | None = None,
+        tier_biases: Sequence[torch.Tensor] | None = None,
     ) -> None:
         super().__init__()
         if not dense_layers:
@@ -391,6 +636,9 @@ class SparseToDenseNetwork(nn.Module):
         self.embedding_bag = SparseTieredEmbeddingBag(
             tier_layers=_as_2d_torch_layers(tier_layers),
             embedding_tiers=embedding_tiers,
+            weight_dtype=embedding_bag_dtype,
+            tier_scales=tier_scales,
+            tier_biases=tier_biases,
         )
         dense_torch_layers = _as_2d_torch_layers(dense_layers)
         out_dim = self.embedding_bag.output_dim
@@ -404,8 +652,39 @@ class SparseToDenseNetwork(nn.Module):
 
         self._legacy_embedding_relu = _legacy_embedding_relu
         self.dense_layers = nn.ParameterList(
-            nn.Parameter(layer.contiguous()) for layer in dense_torch_layers
+            nn.Parameter(layer.contiguous().clone()) for layer in dense_torch_layers
         )
+        if self.embedding_bag.is_quantized:
+            self.eval()
+
+    @property
+    def is_embedding_bag_quantized(self) -> bool:
+        return self.embedding_bag.is_quantized
+
+    def _with_embedding_bag(
+        self, embedding_bag: SparseTieredEmbeddingBag
+    ) -> SparseToDenseNetwork:
+        clone = object.__new__(SparseToDenseNetwork)
+        nn.Module.__init__(clone)
+        clone._legacy_embedding_relu = self._legacy_embedding_relu
+        clone.embedding_bag = embedding_bag
+        clone.dense_layers = nn.ParameterList(
+            nn.Parameter(layer.detach().contiguous().clone())
+            for layer in self.dense_layers
+        )
+        if embedding_bag.is_quantized:
+            clone.eval()
+        return clone
+
+    def quantize_embedding_bag(self) -> SparseToDenseNetwork:
+        """Return an inference-only copy with an asymmetric ``uint8`` embedding bag."""
+        return self._with_embedding_bag(self.embedding_bag.quantize_uint8())
+
+    def dequantize_embedding_bag(
+        self, dtype: torch.dtype = torch.float32
+    ) -> SparseToDenseNetwork:
+        """Return a floating-point copy with a dequantized embedding bag."""
+        return self._with_embedding_bag(self.embedding_bag.dequantize(dtype))
 
     @property
     def device(self) -> torch.device:
@@ -448,6 +727,9 @@ class SparseToDenseNetwork(nn.Module):
 
     def forward(self, batch: ShardedCsrBatch) -> torch.Tensor:
         hidden = self.embedding_bag(batch)
+        target_dtype = self.dense_layers[0].dtype
+        if hidden.dtype != target_dtype:
+            hidden = hidden.to(dtype=target_dtype)
         if self._legacy_embedding_relu:
             hidden = torch.relu(hidden)
         hidden = F.normalize(hidden, dim=-1)

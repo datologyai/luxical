@@ -1,4 +1,5 @@
 mod kernels;
+mod quantized;
 mod summaries;
 mod tiers;
 mod tokenizer;
@@ -333,6 +334,56 @@ impl NativeSpaceSavingSummary {
             .map_err(pyo3::exceptions::PyValueError::new_err)
     }
 
+    /// Tokenize a batch of texts in Rust and update the Space-Saving summary directly,
+    /// without allocating an intermediate PyArrow token list array.
+    #[pyo3(signature = (tokenizer, texts, add_special_tokens = false))]
+    pub fn update_texts(
+        &mut self,
+        py: Python<'_>,
+        tokenizer: &ArrowTokenizer,
+        texts: &Bound<'_, PyAny>,
+        add_special_tokens: bool,
+    ) -> PyResult<usize> {
+        use rayon::prelude::*;
+        let batch = TextBatch::from_py(texts)?;
+        let n = batch.len();
+        if n == 0 {
+            return Ok(0);
+        }
+        py.allow_threads(|| -> Result<(), String> {
+            let tokenized: Result<Vec<Vec<u32>>, String> = (0..n)
+                .into_par_iter()
+                .map_init(
+                    || Vec::with_capacity(512),
+                    |tok_scratch, i| {
+                        let mut ids = Vec::new();
+                        if let Some(text) = batch.get(i) {
+                            tokenizer.encode_into_ids(
+                                text,
+                                add_special_tokens,
+                                tok_scratch,
+                                &mut ids,
+                            )?;
+                        }
+                        Ok(ids)
+                    },
+                )
+                .collect();
+            let tokenized = tokenized?;
+            let total_tokens: usize = tokenized.iter().map(|v| v.len()).sum();
+            let mut flat_tokens = Vec::with_capacity(total_tokens);
+            let mut doc_offsets = Vec::with_capacity(n + 1);
+            doc_offsets.push(0i64);
+            for ids in tokenized {
+                flat_tokens.extend_from_slice(&ids);
+                doc_offsets.push(flat_tokens.len() as i64);
+            }
+            self.engine.update_batch(&flat_tokens, &doc_offsets)
+        })
+        .map_err(pyo3::exceptions::PyValueError::new_err)?;
+        Ok(n)
+    }
+
     pub fn finish<'py>(&self, py: Python<'py>) -> PyResult<SpaceSavingFinishPy<'py>> {
         let width = self.engine.max_ngram_length();
         let (flat_ngs, counts, total_seen, collisions) = py.allow_threads(|| self.engine.finish());
@@ -403,6 +454,85 @@ fn merge_ngram_summaries<'py>(
     Ok((ngs_2d, PyArray1::from_vec(py, out_counts), collisions))
 }
 
+/// Gather selected document rows from one sharded tier's `(offsets, indices, values)`.
+#[pyfunction]
+fn gather_sharded_rows<'py>(
+    py: Python<'py>,
+    offsets: PyReadonlyArray1<'_, i64>,
+    indices: PyReadonlyArray1<'_, i64>,
+    values: PyReadonlyArray1<'_, f32>,
+    row_indices: PyReadonlyArray1<'_, i64>,
+    num_shards: usize,
+) -> PyResult<TfidfCsrPy<'py>> {
+    let offsets_s = offsets.as_slice().map_err(|_| {
+        pyo3::exceptions::PyValueError::new_err("offsets must be contiguous int64.")
+    })?;
+    let indices_s = indices.as_slice().map_err(|_| {
+        pyo3::exceptions::PyValueError::new_err("indices must be contiguous int64.")
+    })?;
+    let values_s = values.as_slice().map_err(|_| {
+        pyo3::exceptions::PyValueError::new_err("values must be contiguous float32.")
+    })?;
+    let rows_s = row_indices.as_slice().map_err(|_| {
+        pyo3::exceptions::PyValueError::new_err("row_indices must be contiguous int64.")
+    })?;
+    let (out_off, out_idx, out_val) = py
+        .allow_threads(|| {
+            tiers::gather_sharded_rows(offsets_s, indices_s, values_s, rows_s, num_shards)
+        })
+        .map_err(pyo3::exceptions::PyValueError::new_err)?;
+    Ok((
+        PyArray1::from_vec(py, out_off),
+        PyArray1::from_vec(py, out_idx),
+        PyArray1::from_vec(py, out_val),
+    ))
+}
+
+/// Asymmetric per-row `uint8` weighted `EmbeddingBag` (`mode="sum"`, `include_last_offset=True`).
+#[pyfunction]
+fn embedding_bag_u8_cpu<'py>(
+    py: Python<'py>,
+    qweight: PyReadonlyArray2<'_, u8>,
+    scales: PyReadonlyArray1<'_, f32>,
+    biases: PyReadonlyArray1<'_, f32>,
+    indices: PyReadonlyArray1<'_, i64>,
+    offsets: PyReadonlyArray1<'_, i64>,
+    weights: PyReadonlyArray1<'_, f32>,
+) -> PyResult<Bound<'py, PyArray2<f32>>> {
+    let shape = qweight.shape();
+    let num_rows = shape[0];
+    let dim = shape[1];
+    let qweight_s = qweight.as_slice().map_err(|_| {
+        pyo3::exceptions::PyValueError::new_err("qweight must be a C-contiguous 2D uint8 array.")
+    })?;
+    let scales_s = scales.as_slice().map_err(|_| {
+        pyo3::exceptions::PyValueError::new_err("scales must be a contiguous 1D float32 array.")
+    })?;
+    let biases_s = biases.as_slice().map_err(|_| {
+        pyo3::exceptions::PyValueError::new_err("biases must be a contiguous 1D float32 array.")
+    })?;
+    let indices_s = indices.as_slice().map_err(|_| {
+        pyo3::exceptions::PyValueError::new_err("indices must be a contiguous 1D int64 array.")
+    })?;
+    let offsets_s = offsets.as_slice().map_err(|_| {
+        pyo3::exceptions::PyValueError::new_err("offsets must be a contiguous 1D int64 array.")
+    })?;
+    let weights_s = weights.as_slice().map_err(|_| {
+        pyo3::exceptions::PyValueError::new_err("weights must be a contiguous 1D float32 array.")
+    })?;
+    let num_bags = offsets_s.len().saturating_sub(1);
+    let out = py
+        .allow_threads(|| {
+            quantized::embedding_bag_u8_cpu(
+                qweight_s, num_rows, dim, scales_s, biases_s, indices_s, offsets_s, weights_s,
+            )
+        })
+        .map_err(pyo3::exceptions::PyValueError::new_err)?;
+    PyArray1::from_vec(py, out)
+        .reshape([num_bags, dim])
+        .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))
+}
+
 #[pymodule]
 fn _native(_py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<ArrowTokenizer>()?;
@@ -410,7 +540,9 @@ fn _native(_py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<NativeSpaceSavingSummary>()?;
     m.add_function(wrap_pyfunction!(hash_ngrams, m)?)?;
     m.add_function(wrap_pyfunction!(shard_csr_tiers, m)?)?;
+    m.add_function(wrap_pyfunction!(gather_sharded_rows, m)?)?;
     m.add_function(wrap_pyfunction!(merge_ngram_summaries, m)?)?;
+    m.add_function(wrap_pyfunction!(embedding_bag_u8_cpu, m)?)?;
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     Ok(())
 }

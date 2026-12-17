@@ -20,6 +20,7 @@ arrow = { version = "55.1.0", features = ["pyarrow"] }
 arrow-array = "55.1.0"
 arrow-data = "55.1.0"
 rayon = "1.10.0"
+pulp = "0.21"
 
 [profile.release]
 lto = "thin"

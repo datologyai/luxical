@@ -199,14 +199,16 @@ def test_finetune_trains_both_sides_and_reuses_tfidf(tmp_path: Path) -> None:
     )
     fresh_head = build_two_layer_relu(None, input_dim=4, output_dim=1)
     calls = 0
-    original = LexicalFeatureExtractor.transform
+    original = LuxicalEmbeddingModel.featurize_texts_to_sharded_csr
 
-    def _count_transform(self, tokenized_documents):
+    def _count_featurize(self, texts, *args, **kwargs):
         nonlocal calls
         calls += 1
-        return original(self, tokenized_documents)
+        return original(self, texts, *args, **kwargs)
 
-    with patch.object(LexicalFeatureExtractor, "transform", _count_transform):
+    with patch.object(
+        LuxicalEmbeddingModel, "featurize_texts_to_sharded_csr", _count_featurize
+    ):
         result = finetune_binary_classification(
             embedder=embedder,
             train_texts=train_texts,
@@ -463,14 +465,16 @@ def test_multi_shard_finetune_reuses_tfidf_and_updates_both_sides() -> None:
     bag_before = embedder.dense_projector.embedding_bag.tier_weights[0].detach().clone()
     dense_before = embedder.dense_projector.dense_layers[0].detach().clone()
     calls = 0
-    original = LexicalFeatureExtractor.transform
+    original = LuxicalEmbeddingModel.featurize_texts_to_sharded_csr
 
-    def _count_transform(self, tokenized_documents):
+    def _count_featurize(self, texts, *args, **kwargs):
         nonlocal calls
         calls += 1
-        return original(self, tokenized_documents)
+        return original(self, texts, *args, **kwargs)
 
-    with patch.object(LexicalFeatureExtractor, "transform", _count_transform):
+    with patch.object(
+        LuxicalEmbeddingModel, "featurize_texts_to_sharded_csr", _count_featurize
+    ):
         result = finetune_binary_classification(
             embedder=embedder,
             train_texts=_texts(4),

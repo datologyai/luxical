@@ -11,7 +11,7 @@ import torch
 from luxical.builders import build_model_from_ngram_summary
 from luxical.checkpoints import (
     LEGACY_MODEL_FORMAT_VERSION,
-    LUXICAL_TWO_MODEL_FORMAT_VERSION,
+    LUXICAL_V5_MODEL_FORMAT_VERSION,
     load_model,
     model_from_weight_state_dict,
     model_to_tensor_state_dict,
@@ -191,7 +191,7 @@ def test_thermal_checkpoint_roundtrip_preserves_layout_and_embeddings(
         create_test_model(), thermal_layout=ThermalEmbeddingLayout((0.01, 0.1, 0.3), 3)
     )
     state = model_to_tensor_state_dict(model)
-    assert state["embedder.version"].item() == LUXICAL_TWO_MODEL_FORMAT_VERSION
+    assert state["embedder.version"].item() == LUXICAL_V5_MODEL_FORMAT_VERSION
     if format_name == "state_dict":
         loaded = model_from_weight_state_dict(model.tokenizer, state)
     else:
@@ -212,7 +212,7 @@ def test_thermal_checkpoint_roundtrip_preserves_layout_and_embeddings(
 def test_plain_checkpoint_uses_current_version_and_has_no_layout() -> None:
     model = create_test_model()
     state = model_to_tensor_state_dict(model)
-    assert state["embedder.version"].item() == LUXICAL_TWO_MODEL_FORMAT_VERSION
+    assert state["embedder.version"].item() == LUXICAL_V5_MODEL_FORMAT_VERSION
     assert "embedder.thermal_temperatures" not in state
     assert model_from_weight_state_dict(model.tokenizer, state).thermal_layout is None
 
