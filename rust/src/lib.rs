@@ -1,5 +1,6 @@
 mod kernels;
 mod quantized;
+mod simd;
 mod summaries;
 mod tiers;
 mod tokenizer;

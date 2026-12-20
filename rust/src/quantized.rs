@@ -1,20 +1,8 @@
 use pulp::{Arch, Simd, WithSimd};
 use rayon::prelude::*;
 
+use crate::simd::{accum_u8_scaled_simd, add_scalar_simd, prefetch_span};
 use crate::tiers::validate_offsets;
-
-/// Software prefetch hint for the next row in `qweight` to hide DRAM latency on random gathers.
-#[inline(always)]
-fn prefetch_row(ptr: *const u8) {
-    #[cfg(target_arch = "x86_64")]
-    unsafe {
-        core::arch::x86_64::_mm_prefetch(ptr as *const i8, core::arch::x86_64::_MM_HINT_T0);
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        let _ = ptr;
-    }
-}
 
 struct ChunkKernel<'a> {
     qweight: &'a [u8],
@@ -39,10 +27,6 @@ impl WithSimd for ChunkKernel<'_> {
             return Ok(());
         }
         let num_rows = self.num_rows;
-        let lanes = core::mem::size_of::<S::f32s>() / core::mem::size_of::<f32>();
-        debug_assert!(lanes <= 16);
-
-        let mut tmp = [0.0f32; 16];
 
         for (local_bag, dst) in self.out_chunk.chunks_exact_mut(dim).enumerate() {
             let bag_idx = self.bag_start + local_bag;
@@ -55,9 +39,6 @@ impl WithSimd for ChunkKernel<'_> {
             }
 
             let mut bias_acc = 0.0f32;
-            let (dst_head, dst_tail) = S::as_mut_simd_f32s(dst);
-            let head_elems = dst_head.len() * lanes;
-
             for pos in start..end {
                 let raw_idx = self.indices[pos];
                 if raw_idx < 0 || (raw_idx as usize) >= num_rows {
@@ -67,11 +48,13 @@ impl WithSimd for ChunkKernel<'_> {
                 }
                 let row_idx = raw_idx as usize;
 
-                if pos + 1 < end {
-                    let next_raw = self.indices[pos + 1];
+                // Prefetch 2 entries ahead across the full row width (128B stride) so DRAM
+                // fetches for wide head tiers (320-480B) overlap with two FMA iterations.
+                if pos + 2 < end {
+                    let next_raw = self.indices[pos + 2];
                     if next_raw >= 0 && (next_raw as usize) < num_rows {
                         let next_off = (next_raw as usize) * dim;
-                        prefetch_row(self.qweight.as_ptr().wrapping_add(next_off));
+                        prefetch_span(self.qweight.as_ptr().wrapping_add(next_off), dim);
                     }
                 }
 
@@ -80,32 +63,10 @@ impl WithSimd for ChunkKernel<'_> {
                 bias_acc += w * self.biases[row_idx];
 
                 let row = &self.qweight[row_idx * dim..(row_idx + 1) * dim];
-                let s_vec = simd.splat_f32s(s);
-
-                for (chunk_idx, acc) in dst_head.iter_mut().enumerate() {
-                    let base = chunk_idx * lanes;
-                    let row_slice = &row[base..base + lanes];
-                    for k in 0..lanes {
-                        tmp[k] = row_slice[k] as f32;
-                    }
-                    let q_vec = S::as_simd_f32s(&tmp[..lanes]).0[0];
-                    *acc = simd.mul_add_f32s(s_vec, q_vec, *acc);
-                }
-
-                for (d, &q) in dst_tail.iter_mut().zip(&row[head_elems..]) {
-                    *d += s * (q as f32);
-                }
+                accum_u8_scaled_simd(simd, dst, row, s);
             }
 
-            if bias_acc != 0.0 {
-                let b_vec = simd.splat_f32s(bias_acc);
-                for acc in dst_head.iter_mut() {
-                    *acc = simd.add_f32s(*acc, b_vec);
-                }
-                for d in dst_tail.iter_mut() {
-                    *d += bias_acc;
-                }
-            }
+            add_scalar_simd(simd, dst, bias_acc);
         }
 
         Ok(())
