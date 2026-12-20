@@ -16,6 +16,7 @@ from .checkpoints import (
 )
 from .lexical_features import LexicalFeatureExtractor
 from .model import LuxicalEmbeddingModel
+from .seq_branch import MinGRUConfig, WriteGatedMinGRUBranch
 from .sparse_to_dense import (
     EmbeddingTierSpec,
     ShardedCsrBatch,
@@ -42,6 +43,7 @@ __all__ = [
     "LUXICAL_V5_MODEL_FORMAT_VERSION",
     "LexicalFeatureExtractor",
     "LuxicalEmbeddingModel",
+    "MinGRUConfig",
     "ShardedCsrBatch",
     "SparseTieredEmbeddingBag",
     "SparseToDenseNetwork",
@@ -49,6 +51,7 @@ __all__ = [
     "ThermalEmbeddingLayout",
     "TierCsrBatch",
     "VocabularySelectionConfig",
+    "WriteGatedMinGRUBranch",
     "load_arrow_tokenizer_from_file",
     "load_arrow_tokenizer_from_pretrained",
     "build_model_from_ngram_summary",

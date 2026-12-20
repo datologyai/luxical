@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import logging
 import math
 from typing import TYPE_CHECKING, Any, NamedTuple, Sequence, TypeVar
@@ -10,6 +11,7 @@ from numpy.typing import NDArray
 
 from luxical.lexical_features import LexicalFeatureExtractor
 from luxical.model import LuxicalEmbeddingModel
+from luxical.seq_branch import MinGRUConfig, WriteGatedMinGRUBranch
 from luxical.sparse_to_dense import EmbeddingTierSpec, SparseToDenseNetwork
 from luxical.thermal import ThermalEmbeddingLayout
 from luxical.tokenization import ArrowTokenizer
@@ -114,6 +116,20 @@ def select_vocabulary_from_ngram_summary(
     return kept_ngrams, kept_counts
 
 
+def _tokenizer_vocab_size(tokenizer: ArrowTokenizer) -> int:
+    tok_data = json.loads(tokenizer.to_str())
+    tok_vocab = tok_data.get("model", {}).get("vocab", {})
+    max_id = -1
+    if isinstance(tok_vocab, dict) and tok_vocab:
+        max_id = max(int(v) for v in tok_vocab.values())
+    elif isinstance(tok_vocab, list) and tok_vocab:
+        max_id = len(tok_vocab) - 1
+    for added in tok_data.get("added_tokens", []):
+        if isinstance(added, dict) and isinstance(added.get("id"), int):
+            max_id = max(max_id, int(added["id"]))
+    return max(1, max_id + 1)
+
+
 def initialize_dense_network(
     *,
     input_dim: int,
@@ -121,6 +137,7 @@ def initialize_dense_network(
     embedding_dim: int | None = None,
     num_embedding_shards: int = 1,
     embedding_tiers: Sequence[EmbeddingTierSpec] | None = None,
+    seq_branch: WriteGatedMinGRUBranch | None = None,
     device: torch.device = torch.device("cpu"),
     dtype: torch.dtype = torch.float32,
     seed: int = 0,
@@ -145,11 +162,12 @@ def initialize_dense_network(
         tiers = (EmbeddingTierSpec(input_dim, embedding_dim, num_embedding_shards),)
 
     bag_out_dim = sum(t.output_dim for t in tiers)
+    seq_out_dim = seq_branch.output_dim if seq_branch is not None else 0
     tier_desc = " + ".join(
         f"{t.vocab_size:,d}:({t.num_shards}x{t.embedding_dim}d)" for t in tiers
     )
     bag_params = sum(t.vocab_size * t.embedding_dim for t in tiers)
-    all_dims = [bag_out_dim, *mlp_dims]
+    all_dims = [bag_out_dim + seq_out_dim, *mlp_dims]
     mlp_params = sum(d_in * d_out for d_in, d_out in zip(all_dims[:-1], all_dims[1:]))
     mlp_desc = " -> ".join(str(d) for d in all_dims)
     logger.info(
@@ -182,6 +200,7 @@ def initialize_dense_network(
         embedding_tiers=tiers,
         tier_layers=tier_layers,
         dense_layers=dense_layers,
+        seq_branch=seq_branch,
     )
 
 
@@ -197,6 +216,7 @@ def build_model_from_ngram_summary(
     dense_layer_init_seed: int = 0,
     use_idf_scaling: bool = True,
     thermal_temperatures: Sequence[float] | None = None,
+    seq_config: MinGRUConfig | None = None,
 ) -> LuxicalEmbeddingModel:
     if not mlp_dims:
         raise ValueError("mlp_dims must specify at least one dense layer.")
@@ -237,12 +257,33 @@ def build_model_from_ngram_summary(
         idf_values=idf_values,
     )
 
+    seq_branch: WriteGatedMinGRUBranch | None = None
+    if seq_config is not None:
+        if fitted_tiers is not None:
+            resolved_tiers = fitted_tiers
+        else:
+            assert embedding_dim is not None
+            resolved_tiers = (
+                EmbeddingTierSpec(
+                    kept_ngrams.shape[0], embedding_dim, num_embedding_shards
+                ),
+            )
+        seq_branch = WriteGatedMinGRUBranch(
+            config=seq_config,
+            vocab_size=_tokenizer_vocab_size(tokenizer),
+            vocabulary_ngrams=lexical_features.vocabulary_ngrams,
+            idf_values=lexical_features.idf_values,
+            tier_specs=resolved_tiers,
+            init_seed=dense_layer_init_seed,
+        )
+
     dense = initialize_dense_network(
         input_dim=kept_ngrams.shape[0],
         mlp_dims=mlp_dims,
         embedding_dim=embedding_dim,
         num_embedding_shards=num_embedding_shards,
         embedding_tiers=fitted_tiers,
+        seq_branch=seq_branch,
         seed=dense_layer_init_seed,
     )
     if thermal_layout is not None:

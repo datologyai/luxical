@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Sequence
 
@@ -16,7 +17,8 @@ from luxical._triton_u8 import embedding_bag_u8_cuda
 from luxical.misc_utils import l2_normalize
 
 if TYPE_CHECKING:
-    from luxical._native import ShardedCsrTuple
+    from luxical._native import NativeFeaturizer, ShardedCsrTuple
+    from luxical.seq_branch import WriteGatedMinGRUBranch
 
 
 @dataclass(frozen=True)
@@ -100,16 +102,23 @@ class ShardedCsrBatch:
 
     Un-tiered models use ``len(tiers) == 1``; multi-tier models store one
     :class:`TierCsrBatch` per tier in ``tiers`` with tier-local indices in
-    ``[0, tier.vocab_size)``.
+    ``[0, tier.vocab_size)``. Hybrid sequence models also attach CPU
+    ``(flat_tokens, doc_offsets)`` from the same tokenization pass.
     """
 
     batch_size: int
     vocab_size: int
     tiers: tuple[TierCsrBatch, ...]
+    flat_tokens: NDArray[np.uint32] | None = None
+    doc_offsets: NDArray[np.int64] | None = None
 
     def __post_init__(self) -> None:
         if not self.tiers:
             raise ValueError("ShardedCsrBatch requires at least one TierCsrBatch.")
+        if (self.flat_tokens is None) != (self.doc_offsets is None):
+            raise ValueError(
+                "flat_tokens and doc_offsets must either both be set or both be None."
+            )
 
     @property
     def device(self) -> torch.device:
@@ -127,6 +136,8 @@ class ShardedCsrBatch:
             tiers=tuple(
                 tier.to(target, non_blocking=non_blocking) for tier in self.tiers
             ),
+            flat_tokens=self.flat_tokens,
+            doc_offsets=self.doc_offsets,
         )
 
     def pin_memory(self) -> ShardedCsrBatch:
@@ -134,6 +145,8 @@ class ShardedCsrBatch:
             batch_size=self.batch_size,
             vocab_size=self.vocab_size,
             tiers=tuple(tier.pin_memory() for tier in self.tiers),
+            flat_tokens=self.flat_tokens,
+            doc_offsets=self.doc_offsets,
         )
 
 
@@ -144,6 +157,8 @@ def sharded_csr_batch_from_native(
     batch_size: int,
     vocab_size: int,
     is_uniform_shorthand: bool = False,
+    flat_tokens: NDArray[np.uint32] | None = None,
+    doc_offsets: NDArray[np.int64] | None = None,
 ) -> ShardedCsrBatch:
     """Wrap packed Rust sharded CSR arrays into zero-copy :class:`ShardedCsrBatch` views."""
     flat_idx, flat_val, flat_off, tier_nnz_starts, tier_offset_starts = native_out
@@ -167,6 +182,8 @@ def sharded_csr_batch_from_native(
         batch_size=batch_size,
         vocab_size=vocab_size,
         tiers=tier_batches,
+        flat_tokens=flat_tokens,
+        doc_offsets=doc_offsets,
     )
 
 
@@ -610,7 +627,7 @@ def _as_2d_torch_layers(
 
 
 class SparseToDenseNetwork(nn.Module):
-    """Feedforward projection from :class:`SparseTieredEmbeddingBag` through ReLU MLP layers."""
+    """Feedforward projection from :class:`SparseTieredEmbeddingBag` (and optional WG1 sequence branch) through ReLU MLP layers."""
 
     def __init__(
         self,
@@ -622,6 +639,7 @@ class SparseToDenseNetwork(nn.Module):
         embedding_bag_dtype: torch.dtype | None = None,
         tier_scales: Sequence[torch.Tensor] | None = None,
         tier_biases: Sequence[torch.Tensor] | None = None,
+        seq_branch: WriteGatedMinGRUBranch | None = None,
     ) -> None:
         super().__init__()
         if not dense_layers:
@@ -632,6 +650,10 @@ class SparseToDenseNetwork(nn.Module):
             raise ValueError(
                 "_legacy_embedding_relu is only valid for unsharded single-tier legacy models."
             )
+        if _legacy_embedding_relu and seq_branch is not None:
+            raise ValueError(
+                "_legacy_embedding_relu cannot be combined with seq_branch."
+            )
 
         self.embedding_bag = SparseTieredEmbeddingBag(
             tier_layers=_as_2d_torch_layers(tier_layers),
@@ -640,8 +662,11 @@ class SparseToDenseNetwork(nn.Module):
             tier_scales=tier_scales,
             tier_biases=tier_biases,
         )
+        self.seq_branch = seq_branch
         dense_torch_layers = _as_2d_torch_layers(dense_layers)
-        out_dim = self.embedding_bag.output_dim
+        out_dim = self.embedding_bag.output_dim + (
+            seq_branch.output_dim if seq_branch is not None else 0
+        )
         for next_layer in dense_torch_layers:
             if out_dim != next_layer.shape[1]:
                 raise ValueError(
@@ -661,6 +686,42 @@ class SparseToDenseNetwork(nn.Module):
     def is_embedding_bag_quantized(self) -> bool:
         return self.embedding_bag.is_quantized
 
+    def _load_from_state_dict(
+        self,
+        state_dict: dict[str, torch.Tensor],
+        prefix: str,
+        local_metadata: dict[str, object],
+        strict: bool,
+        missing_keys: list[str],
+        unexpected_keys: list[str],
+        error_msgs: list[str],
+    ) -> None:
+        if self.seq_branch is not None:
+            self.seq_branch.invalidate_folded_cache()
+        super()._load_from_state_dict(
+            state_dict,
+            prefix,
+            local_metadata,
+            strict,
+            missing_keys,
+            unexpected_keys,
+            error_msgs,
+        )
+
+    def lexical_and_fusion_parameters(self) -> list[nn.Parameter]:
+        """Parameters optimized with the base Luxical learning rate (bag, fusion norm/scale, MLP)."""
+        params: list[nn.Parameter] = list(self.embedding_bag.parameters())
+        if self.seq_branch is not None:
+            params.extend(self.seq_branch.fusion_parameters())
+        params.extend(self.dense_layers.parameters())
+        return params
+
+    def seq_branch_parameters(self) -> list[nn.Parameter]:
+        """Sequence backbone parameters (empty for pure-BoW models)."""
+        if self.seq_branch is None:
+            return []
+        return self.seq_branch.seq_parameters()
+
     def _with_embedding_bag(
         self, embedding_bag: SparseTieredEmbeddingBag
     ) -> SparseToDenseNetwork:
@@ -668,12 +729,17 @@ class SparseToDenseNetwork(nn.Module):
         nn.Module.__init__(clone)
         clone._legacy_embedding_relu = self._legacy_embedding_relu
         clone.embedding_bag = embedding_bag
+        clone.seq_branch = (
+            copy.deepcopy(self.seq_branch) if self.seq_branch is not None else None
+        )
         clone.dense_layers = nn.ParameterList(
             nn.Parameter(layer.detach().contiguous().clone())
             for layer in self.dense_layers
         )
         if embedding_bag.is_quantized:
             clone.eval()
+            if clone.seq_branch is not None and embedding_bag.device.type == "cpu":
+                clone.seq_branch.fold_for_cpu(embedding_bag)
         return clone
 
     def quantize_embedding_bag(self) -> SparseToDenseNetwork:
@@ -722,10 +788,19 @@ class SparseToDenseNetwork(nn.Module):
                 f"{s.vocab_size}:{s.num_shards}×{s.embedding_dim}" for s in tiers
             )
             dims = [f"{self.input_dim} --[{desc}]--> {self.embedding_bag.output_dim}"]
+        if self.seq_branch is not None:
+            dims[-1] = (
+                f"{dims[-1]} + WG1({self.seq_branch.state_dim}d->{self.seq_branch.output_dim})"
+            )
         dims.extend(str(d) for d in self.mlp_dims)
         return f"SparseToDenseNetwork(architecture={' → '.join(dims)}, mlp_layers={len(self.dense_layers)}, device={self.device!r})"
 
-    def forward(self, batch: ShardedCsrBatch) -> torch.Tensor:
+    def forward(
+        self,
+        batch: ShardedCsrBatch,
+        *,
+        native_featurizer: NativeFeaturizer | None = None,
+    ) -> torch.Tensor:
         hidden = self.embedding_bag(batch)
         target_dtype = self.dense_layers[0].dtype
         if hidden.dtype != target_dtype:
@@ -733,6 +808,18 @@ class SparseToDenseNetwork(nn.Module):
         if self._legacy_embedding_relu:
             hidden = torch.relu(hidden)
         hidden = F.normalize(hidden, dim=-1)
+        if self.seq_branch is not None:
+            if batch.flat_tokens is None or batch.doc_offsets is None:
+                raise ValueError(
+                    "Hybrid SparseToDenseNetwork requires flat_tokens and doc_offsets on ShardedCsrBatch."
+                )
+            z_seq = self.seq_branch.forward_ragged(
+                batch.flat_tokens,
+                batch.doc_offsets,
+                self.embedding_bag,
+                native_featurizer=native_featurizer,
+            )
+            hidden = torch.cat([hidden, z_seq.to(dtype=target_dtype)], dim=-1)
         for layer in self.dense_layers[:-1]:
             hidden = F.normalize(torch.relu(hidden @ layer.T), dim=-1)
         return l2_normalize(hidden @ self.dense_layers[-1].T, dim=-1)

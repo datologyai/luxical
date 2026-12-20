@@ -165,3 +165,50 @@ def test_huggingface_wrapper_device_and_dtype_without_registered_params(
         rtol=1e-5,
         atol=1e-6,
     )
+
+
+def test_huggingface_wrapper_supports_wg1_seq_hybrid_v5_checkpoint(
+    tmp_path: Path,
+) -> None:
+    from luxical import MinGRUConfig
+
+    ngrams = np.array(
+        [
+            [1, 2, 0xFFFFFFFF],
+            [2, 3, 0xFFFFFFFF],
+            [3, 0xFFFFFFFF, 0xFFFFFFFF],
+            [2, 0xFFFFFFFF, 0xFFFFFFFF],
+            [1, 0xFFFFFFFF, 0xFFFFFFFF],
+        ],
+        dtype=np.uint32,
+    )
+    counts = np.array([10, 20, 30, 40, 50], dtype=np.int64)
+    summary = NgramSummary(
+        ngrams=ngrams,
+        approximate_counts=counts,
+        total_ngrams_seen=150,
+        hash_collisions_skipped=0,
+    )
+    tiers = (
+        EmbeddingTierSpec(vocab_size=2, embedding_dim=8, num_shards=1),
+        EmbeddingTierSpec(vocab_size=3, embedding_dim=4, num_shards=1),
+    )
+    model = build_model_from_ngram_summary(
+        ngram_summary=summary,
+        tokenizer=create_test_arrow_tokenizer(),
+        embedding_tiers=tiers,
+        mlp_dims=(16, 6),
+        dense_layer_init_seed=19,
+        seq_config=MinGRUConfig(tok_dim=8, state_dim=8, max_order=3, max_tokens=32),
+    )
+    model.eval()
+    export_dir = export_to_huggingface(model, tmp_path / "hybrid_hf")
+    wrapped = AutoModel.from_pretrained(export_dir, trust_remote_code=True)
+    texts = ["luxical sparse runtime", "runtime sparse luxical", ""]
+    with torch.inference_mode():
+        actual = wrapped(texts).embeddings.cpu().numpy()
+    np.testing.assert_allclose(
+        actual, model.batch_embed_texts(texts), rtol=1e-5, atol=1e-6
+    )
+    reloaded = load_from_huggingface(export_dir)
+    assert reloaded.has_seq_branch

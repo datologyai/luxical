@@ -235,6 +235,83 @@ impl VocabTable {
             }
         }
     }
+
+    /// Position-aligned n-gram lookup for orders `2..=eff_order` ending at each token position.
+    /// Writes into `out_vidx` of length `tokens.len() * (eff_order - 1)` in row-major order
+    /// `[pos * stride + (order - 2)]`, with `-1` on miss.
+    #[inline]
+    pub fn scan_positional_ngrams_all(
+        &self,
+        tokens: &[u32],
+        max_ngram_length: usize,
+        max_order: usize,
+        out_vidx: &mut [i32],
+    ) {
+        let n = tokens.len();
+        let eff_order = if max_order == 0 {
+            max_ngram_length
+        } else {
+            max_order.min(max_ngram_length)
+        };
+        if n == 0 || eff_order < 2 || self.len == 0 {
+            out_vidx.fill(-1);
+            return;
+        }
+        let stride = eff_order - 1;
+        debug_assert!(out_vidx.len() >= n * stride);
+        out_vidx[..n * stride].fill(-1);
+
+        let keys_ptr = self.keys.as_ptr();
+        let shift = self.shift;
+        let mask = self.mask;
+
+        // Batch `PREFETCH_BATCH` open-addressed hash probes and prefetch `keys[slot]` ahead of
+        // probing to hide DRAM latency across the multi-million-entry table. Results are indexed
+        // by ending token position (`end_pos`) so each n-gram aligns causally with the token
+        // that completes it.
+        let mut hash_buf = [0u64; PREFETCH_BATCH];
+        let mut slot_buf = [0usize; PREFETCH_BATCH];
+        let mut out_idx_buf = [0usize; PREFETCH_BATCH];
+        let mut count = 0usize;
+
+        for start in 0..n {
+            let max_len = eff_order.min(n - start);
+            if max_len < 2 {
+                continue;
+            }
+            let mut h =
+                fnv1a_step_u32(FNV_OFFSET_BASIS_64, unsafe { *tokens.get_unchecked(start) });
+            for offset in 1..max_len {
+                let tok = unsafe { *tokens.get_unchecked(start + offset) };
+                h = fnv1a_step_u32(h, tok);
+                let rem = max_ngram_length - 1 - offset;
+                let full_h = fnv1a_pad_empty(h, rem);
+                let slot = Self::slot_for(full_h, shift, mask);
+                let end_pos = start + offset;
+                let ord_idx = offset - 1;
+
+                hash_buf[count] = full_h;
+                slot_buf[count] = slot;
+                out_idx_buf[count] = end_pos * stride + ord_idx;
+                prefetch_read(unsafe { keys_ptr.add(slot) });
+                count += 1;
+
+                if count == PREFETCH_BATCH {
+                    for j in 0..PREFETCH_BATCH {
+                        if let Some(idx) = self.get_with_initial_slot(hash_buf[j], slot_buf[j]) {
+                            unsafe { *out_vidx.get_unchecked_mut(out_idx_buf[j]) = idx as i32 };
+                        }
+                    }
+                    count = 0;
+                }
+            }
+        }
+        for j in 0..count {
+            if let Some(idx) = self.get_with_initial_slot(hash_buf[j], slot_buf[j]) {
+                unsafe { *out_vidx.get_unchecked_mut(out_idx_buf[j]) = idx as i32 };
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -303,5 +380,40 @@ mod tests {
         let hashes = hash_ngrams_parallel(&[], 3, 0);
         assert_eq!(hashes, vec![FNV_OFFSET_BASIS_64 as i64; 3]);
         assert!(hash_ngrams_parallel(&[], 0, 0).is_empty());
+    }
+
+    #[test]
+    fn test_scan_positional_ngrams_all_matches_positions() {
+        let max_len = 3;
+        let vocab: Vec<[u32; 3]> = vec![
+            [1, EMPTY_TOKEN_VAL, EMPTY_TOKEN_VAL], // 0: unigram (ignored by ho scan)
+            [1, 2, EMPTY_TOKEN_VAL],               // 1: bigram (1,2)
+            [2, 3, EMPTY_TOKEN_VAL],               // 2: bigram (2,3)
+            [1, 2, 3],                             // 3: trigram (1,2,3)
+        ];
+        let flat: Vec<u32> = vocab.iter().flat_map(|r| r.iter().copied()).collect();
+        let keys = hash_ngrams_parallel(&flat, vocab.len(), max_len);
+        let vals: Vec<u32> = (0..vocab.len() as u32).collect();
+        let table = VocabTable::from_keys_and_vals(&keys, &vals).unwrap();
+
+        let tokens = [1u32, 2, 3, 1, 2];
+        let mut out = vec![0i32; tokens.len() * 2];
+        table.scan_positional_ngrams_all(&tokens, max_len, 3, &mut out);
+        // pos 0: [-1, -1]
+        // pos 1: (1,2) -> 1, trigram -> -1
+        // pos 2: (2,3) -> 2, (1,2,3) -> 3
+        // pos 3: (3,1) -> -1, (2,3,1) -> -1
+        // pos 4: (1,2) -> 1, (3,1,2) -> -1
+        assert_eq!(out, vec![-1, -1, 1, -1, 2, 3, -1, -1, 1, -1]);
+
+        // Clamped to max_order=2 (bigrams only)
+        let mut out2 = vec![0i32; tokens.len()];
+        table.scan_positional_ngrams_all(&tokens, max_len, 2, &mut out2);
+        assert_eq!(out2, vec![-1, 1, 2, -1, 1]);
+
+        // Empty input
+        let mut empty: Vec<i32> = Vec::new();
+        table.scan_positional_ngrams_all(&[], max_len, 3, &mut empty);
+        assert!(empty.is_empty());
     }
 }
