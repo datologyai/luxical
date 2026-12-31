@@ -442,6 +442,17 @@ just publish-wheel-luxical
 
 ## Release Notes
 
+### v3.0.0rc1 — 2026-12-31
+
+Luxical 3.0 is a major native-runtime rewrite and architecture expansion:
+
+- **All-in-one Rust + Python package (`luxical._native`)**: Subsumes `arrow-tokenize` directly into `luxical` as a single `maturin` (`cp311-abi3`) wheel covering Python 3.11–3.14, and completely removes `numba` / `llvmlite` (zero JIT cold-start penalty).
+- **Fused Rayon featurization & runtime-dispatched SIMD CPU kernels**: Combines tokenization, 64-bit FNV-1a open-addressing vocabulary lookup, TF-IDF L2 normalization, and parallel tiered CSR sharding in native Rust (`NativeFeaturizer`), plus shared runtime-dispatched AVX2+FMA (`x86_64`) and NEON (`aarch64`) `u8` widening kernels.
+- **Asymmetric `uint8` Layer-0 `SparseTieredEmbeddingBag` & slim v5 checkpoints**: Supports quantized `uint8` Layer-0 embedding tables on CPU (Rust `pulp`) and CUDA (Triton), and introduces format version 5 safetensors checkpoints omitting redundant lexical hash tables by default.
+- **RNN-inspired hybrid sequence architecture (`WriteGatedMinGRUBranch`)**: Adds optional write-gated Signed MinGRU sequence modeling with `DocQueryPool` and `TiedNgramEmbedder` (streaming Rust CPU kernels + fused Triton GPU scan+pool, serialized in v5 checkpoints).
+- **Rust Space-Saving n-gram summarization & merging**: Ports `space_saving_ngram_summary` (with O(1) small-count indexing, Rayon sharding, and parallel Floyd O(k) per-document sampling) and `merge_summaries` into `luxical._native`; retires `capacity_limited_ngram_summary`.
+- **Geometric `0.82×` octave tier defaults**: Updates `octave_embedding_tiers` to default to geometric per-octave width decay (rounded to multiples of 16), preserving legacy linear `step_dim` support.
+
 ### v2.0.0 — 2026-12-14
 
 Luxical 2.0 is a major release and structural refresh of the library compared to
