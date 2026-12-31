@@ -6,7 +6,7 @@ import numpy as np
 import pyarrow as pa
 import torch
 
-from luxical._native import NativeSpaceSavingSummary, hash_ngrams
+from luxical._native import SpaceSavingAccumulator, hash_ngrams
 from luxical.checkpoints import load_model, save_model
 from luxical.lexical_features import LexicalFeatureExtractor
 from luxical.model import LuxicalEmbeddingModel
@@ -67,7 +67,7 @@ def test_native_space_saving_update_texts_matches_token_stream() -> None:
         num_shards=2,
         random_seed=7,
     )
-    native = NativeSpaceSavingSummary(3, 100, 2, None, 7)
+    native = SpaceSavingAccumulator(3, 100, 2, None, 7)
     assert native.update_texts(tok, texts, add_special_tokens=False) == len(texts)
     ngs, counts, seen, collisions = native.finish()
     np.testing.assert_array_equal(ngs, ref.ngrams)

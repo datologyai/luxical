@@ -25,17 +25,11 @@ from luxical.thermal import ThermalEmbeddingLayout
 from luxical.tokenization import ArrowTokenizer
 
 # Checkpoint format versions:
-#   v1: Legacy format (Luxical 1.x .npz and early safetensors: single-shard bag + post-embedding ReLU)
-#   v4: Luxical 2.0 canonical safetensors (frequency-tiered modulo-sharded bags + mlp_layer_* + optional thermal)
-#   v5: Luxical 3.0+ safetensors (omits redundant ngram_keys/ngram_vals; optional asymmetric uint8 embedding tiers)
-LEGACY_MODEL_FORMAT_VERSION = 1
-LUXICAL_TWO_MODEL_FORMAT_VERSION = 4
-LUXICAL_V5_MODEL_FORMAT_VERSION = 5
-SUPPORTED_MODEL_FORMAT_VERSIONS = (
-    LEGACY_MODEL_FORMAT_VERSION,
-    LUXICAL_TWO_MODEL_FORMAT_VERSION,
-    LUXICAL_V5_MODEL_FORMAT_VERSION,
-)
+#   1: Legacy format (Luxical 1.x .npz and early safetensors: single-shard bag + post-embedding ReLU)
+#   4: Luxical 2.0 canonical safetensors (frequency-tiered modulo-sharded bags + mlp_layer_* + optional thermal)
+#   5: Luxical 3.0+ safetensors (omits redundant ngram_keys/ngram_vals; optional asymmetric uint8 embedding tiers)
+CURRENT_MODEL_FORMAT_VERSION = 5
+SUPPORTED_MODEL_FORMAT_VERSIONS = (1, 4, CURRENT_MODEL_FORMAT_VERSION)
 DEFAULT_CHECKPOINT_FILENAME = "model.safetensors"
 DEFAULT_TOKENIZER_FILENAME = "tokenizer.json"
 STATE_KEY_PREFIX = "embedder"
@@ -157,7 +151,7 @@ def model_to_tensor_state_dict(
         if is_bag_quantized:
             raise ValueError("Legacy v1 checkpoints do not support quantized weights.")
         ngram_keys, ngram_values = extractor.unpacked_ngram_map
-        put("version", torch.tensor([LEGACY_MODEL_FORMAT_VERSION], dtype=torch.int64))
+        put("version", torch.tensor([1], dtype=torch.int64))
         put("recognized_ngrams", torch.from_numpy(extractor.vocabulary_ngrams))
         put("ngram_keys", torch.from_numpy(ngram_keys))
         put("ngram_vals", torch.from_numpy(ngram_values))
@@ -169,7 +163,7 @@ def model_to_tensor_state_dict(
         return state_dict
 
     # v5 omits redundant ngram_keys/ngram_vals (~34 MiB at 3M vocab); recomputed in Rust on load.
-    put("version", torch.tensor([LUXICAL_V5_MODEL_FORMAT_VERSION], dtype=torch.int64))
+    put("version", torch.tensor([CURRENT_MODEL_FORMAT_VERSION], dtype=torch.int64))
     put("recognized_ngrams", torch.from_numpy(extractor.vocabulary_ngrams))
     put("idf_values", torch.from_numpy(extractor.idf_values))
 
@@ -232,7 +226,7 @@ def model_from_weight_state_dict(
         and f"{STATE_KEY_PREFIX}.ngram_vals" in state_dict
     )
 
-    if version == LEGACY_MODEL_FORMAT_VERSION:
+    if version == 1:
         ngram_keys = _cpu_tensor(state_dict, "ngram_keys").numpy().copy()
         ngram_values = _cpu_tensor(state_dict, "ngram_vals").numpy().copy()
         num_layers = int(_cpu_tensor(state_dict, "num_layers")[0].item())
@@ -269,7 +263,7 @@ def model_from_weight_state_dict(
         for row in specs_tensor.tolist()
     )
     has_quantized_tiers = (
-        version == LUXICAL_V5_MODEL_FORMAT_VERSION
+        version == CURRENT_MODEL_FORMAT_VERSION
         and f"{STATE_KEY_PREFIX}.{EMBEDDING_TIER_SCALE_PREFIX}_0" in state_dict
     )
     tier_scales: list[torch.Tensor] | None = None
@@ -395,10 +389,9 @@ def load_model_from_legacy_npz(
     loc = _normalize_uri(path)
     with open_binary_path(loc, "rb") as f, np.load(f, allow_pickle=False) as npzfile:
         version = int(npzfile["version"].item())
-        if version != LEGACY_MODEL_FORMAT_VERSION:
+        if version != 1:
             raise NotImplementedError(
-                f"Unsupported model version {version}. Legacy npz supports version "
-                f"{LEGACY_MODEL_FORMAT_VERSION}."
+                f"Unsupported model version {version}. Legacy npz supports version 1."
             )
 
         tokenizer = ArrowTokenizer(npzfile["tokenizer"].tobytes().decode("utf-8"))

@@ -6,8 +6,7 @@ from .builders import (
     octave_embedding_tiers,
 )
 from .checkpoints import (
-    LUXICAL_TWO_MODEL_FORMAT_VERSION,
-    LUXICAL_V5_MODEL_FORMAT_VERSION,
+    CURRENT_MODEL_FORMAT_VERSION,
     CheckpointSnapshot,
     load_model,
     save_checkpoint_snapshot,
@@ -36,10 +35,9 @@ from .training import distillation_loss
 __all__ = [
     "__version__",
     "ArrowTokenizer",
+    "CURRENT_MODEL_FORMAT_VERSION",
     "CheckpointSnapshot",
     "EmbeddingTierSpec",
-    "LUXICAL_TWO_MODEL_FORMAT_VERSION",
-    "LUXICAL_V5_MODEL_FORMAT_VERSION",
     "LexicalFeatureExtractor",
     "LuxicalEmbeddingModel",
     "ShardedCsrBatch",

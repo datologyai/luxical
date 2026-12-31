@@ -5,10 +5,7 @@ from pathlib import Path
 import numpy as np
 
 from luxical._native import ArrowTokenizer
-from luxical.checkpoints import (
-    LEGACY_MODEL_FORMAT_VERSION,
-    _dense_layers_as_numpy,
-)
+from luxical.checkpoints import _dense_layers_as_numpy
 from luxical.lexical_features import LexicalFeatureExtractor
 from luxical.misc_utils import open_binary_path
 from luxical.model import LuxicalEmbeddingModel
@@ -76,7 +73,7 @@ def write_legacy_npz_fixture(model: LuxicalEmbeddingModel, path: str | Path) -> 
             checkpoint,
             allow_pickle=False,
             tokenizer=np.frombuffer(model.tokenizer.to_str().encode(), dtype=np.uint8),
-            version=np.array([LEGACY_MODEL_FORMAT_VERSION], dtype=np.int64),
+            version=np.array([1], dtype=np.int64),
             recognized_ngrams=model.lexical_feature_extractor.vocabulary_ngrams,
             ngram_hash_to_ngram_idx_keys=ngram_keys,
             ngram_hash_to_ngram_idx_values=ngram_values,

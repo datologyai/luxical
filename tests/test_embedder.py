@@ -14,9 +14,7 @@ from luxical.builders import (
     octave_embedding_tiers,
 )
 from luxical.checkpoints import (
-    LEGACY_MODEL_FORMAT_VERSION,
-    LUXICAL_TWO_MODEL_FORMAT_VERSION,
-    LUXICAL_V5_MODEL_FORMAT_VERSION,
+    CURRENT_MODEL_FORMAT_VERSION,
     load_model,
     model_from_weight_state_dict,
     model_to_tensor_state_dict,
@@ -160,7 +158,7 @@ def test_model_version_checking_for_legacy_npz(tmp_path) -> None:
 
     with np.load(legacy_path) as npzfile:
         saved_version = npzfile["version"].item()
-        assert saved_version == LEGACY_MODEL_FORMAT_VERSION
+        assert saved_version == 1
         bad_data = dict(npzfile.items())
     bad_data["version"] = np.array([999], dtype=np.int64)
     np.savez(bad_path, **bad_data)
@@ -318,7 +316,7 @@ def test_tiered_model_v5_roundtrip_init_and_vocab_fitting(tmp_path) -> None:
     assert model.dense_projector.mlp_dims == (16, 6)
     assert model.dense_projector.dense_layers[0].shape == (16, 40)
     state = model_to_tensor_state_dict(model)
-    assert int(state["embedder.version"].item()) == LUXICAL_V5_MODEL_FORMAT_VERSION
+    assert int(state["embedder.version"].item()) == CURRENT_MODEL_FORMAT_VERSION
     assert "embedder.ngram_keys" not in state
     assert "embedder.ngram_vals" not in state
     assert "embedder.embedding_tier_specs" in state
@@ -474,16 +472,14 @@ def test_quantized_u8_model_v5_checkpoint_roundtrip_and_v4_compat(tmp_path) -> N
     f32_model = create_test_model()
     # All non-legacy saves write slim v5 without redundant ngram hashes.
     f32_v5_state = model_to_tensor_state_dict(f32_model)
-    assert (
-        int(f32_v5_state["embedder.version"].item()) == LUXICAL_V5_MODEL_FORMAT_VERSION
-    )
+    assert int(f32_v5_state["embedder.version"].item()) == CURRENT_MODEL_FORMAT_VERSION
     assert "embedder.ngram_keys" not in f32_v5_state
     assert "embedder.ngram_vals" not in f32_v5_state
 
     q_model = f32_model.quantize_embedding_bag()
     assert q_model.dense_projector.is_embedding_bag_quantized
     q_state = model_to_tensor_state_dict(q_model)
-    assert int(q_state["embedder.version"].item()) == LUXICAL_V5_MODEL_FORMAT_VERSION
+    assert int(q_state["embedder.version"].item()) == CURRENT_MODEL_FORMAT_VERSION
     assert "embedder.ngram_keys" not in q_state
     assert "embedder.ngram_vals" not in q_state
     assert q_state[f"embedder.{EMBEDDING_TIER_WEIGHT_PREFIX}_0"].dtype == torch.uint8
@@ -521,9 +517,7 @@ def test_quantized_u8_model_v5_checkpoint_roundtrip_and_v4_compat(tmp_path) -> N
     # Loading a legacy v4 checkpoint with embedding_bag_dtype=torch.uint8 quantizes on load.
     ngram_keys, ngram_vals = f32_model.lexical_feature_extractor.unpacked_ngram_map
     v4_state = dict(f32_v5_state)
-    v4_state["embedder.version"] = torch.tensor(
-        [LUXICAL_TWO_MODEL_FORMAT_VERSION], dtype=torch.int64
-    )
+    v4_state["embedder.version"] = torch.tensor([4], dtype=torch.int64)
     v4_state["embedder.ngram_keys"] = torch.from_numpy(ngram_keys)
     v4_state["embedder.ngram_vals"] = torch.from_numpy(ngram_vals)
     loaded_q_from_v4 = model_from_weight_state_dict(
