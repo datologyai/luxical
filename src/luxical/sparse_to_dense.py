@@ -182,10 +182,30 @@ class ShardedCsrBatch:
         if self.device.type != "cpu":
             raise ValueError("select_rows requires a CPU ShardedCsrBatch.")
         rows = _as_contiguous_row_indices(row_indices)
+        flat_tokens: NDArray[np.uint32] | None = None
+        doc_offsets: NDArray[np.int64] | None = None
+        if self.flat_tokens is not None and self.doc_offsets is not None:
+            starts = self.doc_offsets[rows]
+            ends = self.doc_offsets[rows + 1]
+            lengths = ends - starts
+            new_offsets = np.empty(rows.shape[0] + 1, dtype=np.int64)
+            new_offsets[0] = 0
+            np.cumsum(lengths, out=new_offsets[1:])
+            new_tokens = np.empty(int(new_offsets[-1]), dtype=np.uint32)
+            for i in range(rows.shape[0]):
+                dst_s, dst_e = int(new_offsets[i]), int(new_offsets[i + 1])
+                if dst_e > dst_s:
+                    new_tokens[dst_s:dst_e] = self.flat_tokens[
+                        int(starts[i]) : int(ends[i])
+                    ]
+            flat_tokens = new_tokens
+            doc_offsets = new_offsets
         return ShardedCsrBatch(
             batch_size=int(rows.shape[0]),
             vocab_size=self.vocab_size,
             tiers=tuple(tier.select_rows(rows) for tier in self.tiers),
+            flat_tokens=flat_tokens,
+            doc_offsets=doc_offsets,
         )
 
 

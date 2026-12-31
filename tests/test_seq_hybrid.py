@@ -403,3 +403,15 @@ def test_tied_ngram_embedder_supports_arbitrary_order_and_large_vocab_ids() -> N
             seq, offsets, net.embedding_bag, use_folded_cpu=False
         ).numpy()
     np.testing.assert_allclose(folded, unfolded, atol=2e-2, rtol=2e-2)
+
+
+def test_hybrid_sharded_csr_batch_select_rows_preserves_tokens() -> None:
+    model = _build_hybrid_model(max_order=2)
+    texts = ["hello world alpha", "beta gamma", "world alpha beta"]
+    batch = model.featurize_texts_to_sharded_csr(texts)
+    order = [2, 0]
+    sub = batch.select_rows(order)
+    with torch.inference_mode():
+        full_embs = model.project_sparse_to_dense(batch).numpy()
+        sub_embs = model.project_sparse_to_dense(sub).numpy()
+    np.testing.assert_allclose(sub_embs, full_embs[order], atol=1e-5)
