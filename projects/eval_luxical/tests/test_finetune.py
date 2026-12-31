@@ -200,10 +200,10 @@ def test_finetune_trains_both_sides_and_reuses_tfidf(tmp_path: Path) -> None:
     calls = 0
     original = LuxicalEmbeddingModel.featurize_texts_to_sharded_csr
 
-    def _count_featurize(self, texts, *args, **kwargs):
+    def _count_featurize(self, texts):
         nonlocal calls
         calls += 1
-        return original(self, texts, *args, **kwargs)
+        return original(self, texts)
 
     with patch.object(
         LuxicalEmbeddingModel, "featurize_texts_to_sharded_csr", _count_featurize
@@ -466,10 +466,10 @@ def test_multi_shard_finetune_reuses_tfidf_and_updates_both_sides() -> None:
     calls = 0
     original = LuxicalEmbeddingModel.featurize_texts_to_sharded_csr
 
-    def _count_featurize(self, texts, *args, **kwargs):
+    def _count_featurize(self, texts):
         nonlocal calls
         calls += 1
-        return original(self, texts, *args, **kwargs)
+        return original(self, texts)
 
     with patch.object(
         LuxicalEmbeddingModel, "featurize_texts_to_sharded_csr", _count_featurize
