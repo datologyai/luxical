@@ -759,7 +759,7 @@ wheels = [
 
 [[package]]
 name = "embeval"
-version = "0.4.0"
+version = "0.4.3"
 source = { editable = "projects/eval_luxical" }
 dependencies = [
     { name = "blingfire2" },

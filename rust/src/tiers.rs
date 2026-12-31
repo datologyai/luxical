@@ -303,6 +303,71 @@ pub fn shard_csr_tiers(
     pack_sharded_csr(&source, layout)
 }
 
+pub type GatheredTierCsr = (Vec<i64>, Vec<i64>, Vec<f32>);
+
+/// Gather selected document rows from one sharded tier's `(offsets, indices, values)` into a
+/// compact minibatch `(out_offsets, out_indices, out_values)`.
+pub fn gather_sharded_rows(
+    offsets: &[i64],
+    indices: &[i64],
+    values: &[f32],
+    row_indices: &[i64],
+    num_shards: usize,
+) -> Result<GatheredTierCsr, String> {
+    if num_shards == 0 {
+        return Err("num_shards must be >= 1.".to_string());
+    }
+    if indices.len() != values.len() {
+        return Err(format!(
+            "indices length ({}) != values length ({}).",
+            indices.len(),
+            values.len()
+        ));
+    }
+    validate_offsets(offsets, indices.len(), "offsets")?;
+    let total_bags = offsets.len() - 1;
+    if !total_bags.is_multiple_of(num_shards) {
+        return Err(format!(
+            "offsets bag count ({total_bags}) is not divisible by num_shards ({num_shards})."
+        ));
+    }
+    let total_rows = total_bags / num_shards;
+
+    let n_rows = row_indices.len();
+    let mut total_nnz = 0usize;
+    for &row in row_indices {
+        if row < 0 || (row as usize) >= total_rows {
+            return Err(format!(
+                "row_indices entry {row} out of range for {total_rows} rows."
+            ));
+        }
+        let bag_start = (row as usize) * num_shards;
+        total_nnz += (offsets[bag_start + num_shards] - offsets[bag_start]) as usize;
+    }
+
+    let mut out_offsets = Vec::with_capacity(n_rows * num_shards + 1);
+    let mut out_indices = Vec::with_capacity(total_nnz);
+    let mut out_values = Vec::with_capacity(total_nnz);
+    out_offsets.push(0i64);
+
+    for &row in row_indices {
+        let bag_start = (row as usize) * num_shards;
+        let start = offsets[bag_start] as usize;
+        let end = offsets[bag_start + num_shards] as usize;
+        let row_cursor = out_indices.len() as i64;
+        if end > start {
+            out_indices.extend_from_slice(&indices[start..end]);
+            out_values.extend_from_slice(&values[start..end]);
+        }
+        for shard in 0..num_shards {
+            let delta = offsets[bag_start + shard + 1] - offsets[bag_start];
+            out_offsets.push(row_cursor + delta);
+        }
+    }
+
+    Ok((out_offsets, out_indices, out_values))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -16,6 +16,7 @@ from luxical.builders import (
 from luxical.checkpoints import (
     LEGACY_MODEL_FORMAT_VERSION,
     LUXICAL_TWO_MODEL_FORMAT_VERSION,
+    LUXICAL_V5_MODEL_FORMAT_VERSION,
     load_model,
     model_from_weight_state_dict,
     model_to_tensor_state_dict,
@@ -284,7 +285,7 @@ def test_sharded_model_build_and_checkpoint_roundtrip(tmp_path) -> None:
             model_from_weight_state_dict(model.tokenizer, bad_state)
 
 
-def test_tiered_model_v4_roundtrip_init_and_vocab_fitting(tmp_path) -> None:
+def test_tiered_model_v5_roundtrip_init_and_vocab_fitting(tmp_path) -> None:
     ngrams = np.array([[i] for i in range(1, 11)], dtype=np.uint32)
     counts = np.arange(1, 11, dtype=np.int64) * 10
     summary = NgramSummary(
@@ -317,7 +318,9 @@ def test_tiered_model_v4_roundtrip_init_and_vocab_fitting(tmp_path) -> None:
     assert model.dense_projector.mlp_dims == (16, 6)
     assert model.dense_projector.dense_layers[0].shape == (16, 40)
     state = model_to_tensor_state_dict(model)
-    assert int(state["embedder.version"].item()) == LUXICAL_TWO_MODEL_FORMAT_VERSION
+    assert int(state["embedder.version"].item()) == LUXICAL_V5_MODEL_FORMAT_VERSION
+    assert "embedder.ngram_keys" not in state
+    assert "embedder.ngram_vals" not in state
     assert "embedder.embedding_tier_specs" in state
     assert "embedder.embedding_tier_weight_0" in state
 
@@ -457,3 +460,81 @@ def test_oov_and_empty_texts_produce_unit_norm_embeddings() -> None:
         np.linalg.norm(embeddings, axis=1), np.ones(3), atol=1e-6
     )
     np.testing.assert_allclose(embeddings[0], embeddings[1], atol=1e-6)
+
+
+def test_quantized_u8_model_v5_checkpoint_roundtrip_and_v4_compat(tmp_path) -> None:
+    import torch
+
+    from luxical.checkpoints import (
+        EMBEDDING_TIER_BIAS_PREFIX,
+        EMBEDDING_TIER_SCALE_PREFIX,
+        EMBEDDING_TIER_WEIGHT_PREFIX,
+    )
+
+    f32_model = create_test_model()
+    # All non-legacy saves write slim v5 without redundant ngram hashes.
+    f32_v5_state = model_to_tensor_state_dict(f32_model)
+    assert (
+        int(f32_v5_state["embedder.version"].item()) == LUXICAL_V5_MODEL_FORMAT_VERSION
+    )
+    assert "embedder.ngram_keys" not in f32_v5_state
+    assert "embedder.ngram_vals" not in f32_v5_state
+
+    q_model = f32_model.quantize_embedding_bag()
+    assert q_model.dense_projector.is_embedding_bag_quantized
+    q_state = model_to_tensor_state_dict(q_model)
+    assert int(q_state["embedder.version"].item()) == LUXICAL_V5_MODEL_FORMAT_VERSION
+    assert "embedder.ngram_keys" not in q_state
+    assert "embedder.ngram_vals" not in q_state
+    assert q_state[f"embedder.{EMBEDDING_TIER_WEIGHT_PREFIX}_0"].dtype == torch.uint8
+    assert q_state[f"embedder.{EMBEDDING_TIER_SCALE_PREFIX}_0"].dtype == torch.float32
+    assert q_state[f"embedder.{EMBEDDING_TIER_BIAS_PREFIX}_0"].dtype == torch.float32
+
+    texts = ["luxical sparse runtime", "dense model", ""]
+    f32_emb = f32_model.batch_embed_texts(texts)
+    q_emb = q_model.batch_embed_texts(texts)
+    cosines = np.sum(f32_emb * q_emb, axis=1)
+    assert float(cosines.min()) > 0.999
+
+    # Model-level dequantize_embedding_bag() returns a trainable float32 model.
+    deq_model = q_model.dequantize_embedding_bag()
+    assert not deq_model.dense_projector.is_embedding_bag_quantized
+    deq_model.train(True)
+    np.testing.assert_allclose(
+        deq_model.batch_embed_texts(texts), q_emb, rtol=1e-5, atol=1e-5
+    )
+
+    # Local directory roundtrip (slim v5).
+    v5_dir = tmp_path / "v5_quantized"
+    save_model(q_model, v5_dir)
+    reloaded = load_model(v5_dir)
+    assert reloaded.dense_projector.is_embedding_bag_quantized
+    np.testing.assert_array_equal(reloaded.batch_embed_texts(texts), q_emb)
+
+    # fsspec memory:// roundtrip.
+    uri = f"memory://luxical-v5-{uuid.uuid4().hex}"
+    save_model(q_model, uri)
+    reloaded_mem = load_model(uri)
+    assert reloaded_mem.dense_projector.is_embedding_bag_quantized
+    np.testing.assert_array_equal(reloaded_mem.batch_embed_texts(texts), q_emb)
+
+    # Loading a legacy v4 checkpoint with embedding_bag_dtype=torch.uint8 quantizes on load.
+    ngram_keys, ngram_vals = f32_model.lexical_feature_extractor.unpacked_ngram_map
+    v4_state = dict(f32_v5_state)
+    v4_state["embedder.version"] = torch.tensor(
+        [LUXICAL_TWO_MODEL_FORMAT_VERSION], dtype=torch.int64
+    )
+    v4_state["embedder.ngram_keys"] = torch.from_numpy(ngram_keys)
+    v4_state["embedder.ngram_vals"] = torch.from_numpy(ngram_vals)
+    loaded_q_from_v4 = model_from_weight_state_dict(
+        f32_model.tokenizer, v4_state, embedding_bag_dtype=torch.uint8
+    )
+    assert loaded_q_from_v4.dense_projector.is_embedding_bag_quantized
+    np.testing.assert_array_equal(loaded_q_from_v4.batch_embed_texts(texts), q_emb)
+
+    # Loading a v5 quantized checkpoint with explicit float32 dequantizes cleanly.
+    dequantized = load_model(v5_dir, embedding_bag_dtype=torch.float32)
+    assert not dequantized.dense_projector.is_embedding_bag_quantized
+    np.testing.assert_allclose(
+        dequantized.batch_embed_texts(texts), q_emb, rtol=1e-5, atol=1e-5
+    )

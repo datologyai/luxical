@@ -7,6 +7,7 @@ from .builders import (
 )
 from .checkpoints import (
     LUXICAL_TWO_MODEL_FORMAT_VERSION,
+    LUXICAL_V5_MODEL_FORMAT_VERSION,
     CheckpointSnapshot,
     load_model,
     save_checkpoint_snapshot,
@@ -38,6 +39,7 @@ __all__ = [
     "CheckpointSnapshot",
     "EmbeddingTierSpec",
     "LUXICAL_TWO_MODEL_FORMAT_VERSION",
+    "LUXICAL_V5_MODEL_FORMAT_VERSION",
     "LexicalFeatureExtractor",
     "LuxicalEmbeddingModel",
     "ShardedCsrBatch",

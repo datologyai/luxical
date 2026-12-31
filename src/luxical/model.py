@@ -90,6 +90,26 @@ class LuxicalEmbeddingModel:
         self.dense_projector.train(mode)
         return self
 
+    def quantize_embedding_bag(self) -> LuxicalEmbeddingModel:
+        """Return an inference-only copy with an asymmetric ``uint8`` embedding bag."""
+        return LuxicalEmbeddingModel(
+            tokenizer=self.tokenizer,
+            lexical_feature_extractor=self.lexical_feature_extractor,
+            dense_projector=self.dense_projector.quantize_embedding_bag(),
+            thermal_layout=self.thermal_layout,
+        )
+
+    def dequantize_embedding_bag(
+        self, dtype: torch.dtype = torch.float32
+    ) -> LuxicalEmbeddingModel:
+        """Return a floating-point copy with a dequantized embedding bag."""
+        return LuxicalEmbeddingModel(
+            tokenizer=self.tokenizer,
+            lexical_feature_extractor=self.lexical_feature_extractor,
+            dense_projector=self.dense_projector.dequantize_embedding_bag(dtype=dtype),
+            thermal_layout=self.thermal_layout,
+        )
+
     def _tier_spec_tuples(self) -> list[tuple[int, int]]:
         return [
             (t.vocab_size, t.num_shards) for t in self.dense_projector.embedding_tiers
