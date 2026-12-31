@@ -28,7 +28,7 @@ from luxical.tokenization import ArrowTokenizer
 # Checkpoint format versions:
 #   v1: Legacy format (Luxical 1.x .npz and early safetensors: single-shard bag + post-embedding ReLU)
 #   v4: Luxical 2.0 canonical safetensors (frequency-tiered modulo-sharded bags + mlp_layer_* + optional thermal)
-#   v5: Luxical 2.1+ safetensors (omits redundant ngram_keys/ngram_vals; optional uint8 tiers + optional WG1 seq_*)
+#   v5: Luxical 3.0+ safetensors (omits redundant ngram_keys/ngram_vals; optional uint8 tiers + optional WG1 seq_*)
 LEGACY_MODEL_FORMAT_VERSION = 1
 LUXICAL_TWO_MODEL_FORMAT_VERSION = 4
 LUXICAL_V5_MODEL_FORMAT_VERSION = 5
