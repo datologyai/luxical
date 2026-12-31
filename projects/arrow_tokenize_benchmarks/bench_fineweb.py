@@ -145,7 +145,7 @@ def _ids_sha256(array: pa.LargeListArray) -> str:
 
 
 def _time_once(texts_path: Path, tokenizer_json: Path) -> None:
-    from arrow_tokenize import ArrowTokenizer
+    from luxical.tokenization import ArrowTokenizer
 
     array = _read_texts(texts_path)
     tokenizer = ArrowTokenizer(tokenizer_json.read_text(encoding="utf-8"))
@@ -285,7 +285,7 @@ def _measure(
 
 def _installed_version(python: str) -> str:
     completed = subprocess.run(
-        [python, "-c", "import arrow_tokenize; print(arrow_tokenize.__version__)"],
+        [python, "-c", "import luxical; print(luxical.__version__)"],
         check=False,
         capture_output=True,
         text=True,
@@ -388,7 +388,7 @@ def _run(
     encode_batch_python: str | None,
     output: Path | None,
 ) -> None:
-    from arrow_tokenize import __version__ as arrow_tokenize_version
+    from luxical import __version__ as arrow_tokenize_version
 
     print(
         f"Streaming {FINEWEB_DOCUMENT_COUNT} documents from "

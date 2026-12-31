@@ -1,17 +1,14 @@
 import uuid
+from collections import Counter
+from typing import Any
 
 import fsspec
 import numpy as np
 import pytest
-from collections import Counter
-from typing import Any
 
 import luxical.ngrams as ngrams_module
 from luxical.ngrams import (
     NgramSummary,
-    bow_matrix_ngrams,
-    bow_matrix_unigrams,
-    capacity_limited_ngram_summary,
     merge_summaries,
     space_saving_ngram_summary,
 )
@@ -61,19 +58,16 @@ def test_space_saving_ngram_summary_basic(num_shards: int) -> None:
         num_shards=num_shards,
     )
 
-    # Determine the padding value used
     dtype = tokenized_texts[0].dtype
+    assert summary.ngrams.dtype == dtype
     pad_val = np.iinfo(dtype).max
 
-    # Calculate expected counts
     all_ngrams = []
     for doc in tokenized_texts:
-        # 1-grams
         for i in range(len(doc)):
             ngram = np.full(max_ngram_length, pad_val, dtype=dtype)
             ngram[0] = doc[i]
             all_ngrams.append(tuple(ngram))
-        # 2-grams
         for i in range(len(doc) - max_ngram_length + 1):
             ngram = np.full(max_ngram_length, pad_val, dtype=dtype)
             ngram[:max_ngram_length] = doc[i : i + max_ngram_length]
@@ -81,13 +75,12 @@ def test_space_saving_ngram_summary_basic(num_shards: int) -> None:
 
     expected_counts = Counter(all_ngrams)
 
-    # Format summary results for comparison
     assert _summary_counts_dict(summary) == expected_counts
     assert summary.total_ngrams_seen == sum(expected_counts.values())
     assert np.all(np.diff(summary.approximate_counts) >= 0)
 
 
-def test_space_saving_ngram_summary_empty_input():
+def test_space_saving_ngram_summary_empty_input() -> None:
     """Test behavior with empty input."""
     summary = space_saving_ngram_summary([], max_ngram_length=5, num_top_items=10)
     assert summary.ngrams.shape[0] == 0
@@ -96,10 +89,9 @@ def test_space_saving_ngram_summary_empty_input():
     assert summary.hash_collisions_skipped == 0
 
 
-def test_space_saving_ngram_summary_num_top_items():
+def test_space_saving_ngram_summary_num_top_items() -> None:
     """Test if `num_top_items` is respected."""
     tokenized_texts = [np.arange(20) for _ in range(5)]
-    # There are more than 10 unique ngrams.
     summary = space_saving_ngram_summary(
         tokenized_texts, max_ngram_length=2, num_top_items=10
     )
@@ -152,11 +144,8 @@ def test_sharded_space_saving_keeps_the_space_saving_guarantees(
     assert summary.ngrams.shape[0] == num_top_items
     assert np.all(np.diff(summary.approximate_counts) >= 0)
 
-    # Counts are never underestimated.
     approximate_counts = _summary_counts_dict(summary)
     assert all(count >= expected[ngram] for ngram, count in approximate_counts.items())
-    # An ngram this frequent is guaranteed a slot in whichever shard it hashes to. The
-    # factor of two leaves room for shards receiving uneven shares of the stream.
     frequent_ngrams = [
         ngram
         for ngram, count in expected.items()
@@ -215,13 +204,12 @@ def test_docs_shorter_than_max_ngram_length() -> None:
     summary = space_saving_ngram_summary(
         tokenized_texts, max_ngram_length=5, num_top_items=10
     )
-    # The summary should not be empty
     assert summary.ngrams.shape[0] > 0
     # 2 + 1 ngrams in the first document and 3 + 2 + 1 in the second.
     assert summary.total_ngrams_seen == 9
 
 
-def test_ngram_summary_merge():
+def test_ngram_summary_merge() -> None:
     """Test merging two NgramSummary objects with exact counts."""
     tokenized_texts1 = [
         np.array([1, 2, 3, 1, 2, 4], dtype=np.uint16),
@@ -230,7 +218,7 @@ def test_ngram_summary_merge():
         np.array([1, 2, 3, 5, 6, 7], dtype=np.uint16),
     ]
     max_ngram_length = 2
-    num_top_items = 50  # High enough to get exact counts
+    num_top_items = 50
 
     summary1 = space_saving_ngram_summary(
         tokenized_texts1,
@@ -252,18 +240,18 @@ def test_ngram_summary_merge():
         num_top_items=num_top_items,
     )
 
+    assert merged_summary.ngrams.dtype == np.uint16
     assert merged_summary.total_ngrams_seen == expected_summary.total_ngrams_seen
     assert (
         merged_summary.hash_collisions_skipped
         == expected_summary.hash_collisions_skipped
     )
-
     assert _summary_counts_dict(merged_summary) == _summary_counts_dict(
         expected_summary
     )
 
 
-def test_ngram_summary_merge_truncation():
+def test_ngram_summary_merge_truncation() -> None:
     """Test that merging correctly truncates to `num_top_items`."""
     ngrams1 = np.array([[1, 2], [3, 4], [5, 6], [7, 8], [9, 10]], dtype=np.uint16)
     counts1 = np.array([10, 9, 3, 2, 1], dtype=np.int64)
@@ -304,7 +292,7 @@ def test_ngram_summary_merge_truncation():
     )
 
 
-def test_ngram_summary_save_load_remote_path():
+def test_ngram_summary_save_load_remote_path() -> None:
     """Round-trip ``save_npz`` / ``load_npz`` via fsspec (``open_binary_path``)."""
     summary = NgramSummary(
         ngrams=np.array([[1, 2], [3, 4]], dtype=np.uint16),
@@ -346,329 +334,42 @@ def test_ngram_summary_save_load_local_path_roundtrip(tmp_path) -> None:
     assert loaded.hash_collisions_skipped == summary.hash_collisions_skipped
 
 
-def test_capacity_limited_ngram_summary_basic():
-    tokenized_texts = [
-        np.array([1, 2, 3, 1, 2, 4], dtype=np.uint16),
-        np.array([1, 2, 3, 5, 6, 7], dtype=np.uint16),
-    ]
-    max_ngram_length = 2
-
-    summary = capacity_limited_ngram_summary(
-        tokenized_texts,
-        max_ngram_length=max_ngram_length,
-        max_unique_ngrams=50,
-    )
-
-    expected_counts = Counter()
-    for doc in tokenized_texts:
-        expected_counts.update(_all_ngram_occurrences(doc, max_ngram_length))
-
-    assert _summary_counts_dict(summary) == expected_counts
-    assert summary.total_ngrams_seen == sum(
-        len(_all_ngram_occurrences(doc, 2)) for doc in tokenized_texts
-    )
-
-
-def test_capacity_limited_ngram_summary_stops_when_full():
-    summary = capacity_limited_ngram_summary(
-        [np.array([1, 2, 1, 2], dtype=np.uint16)],
-        max_ngram_length=1,
-        max_unique_ngrams=2,
-    )
-
-    assert _summary_counts_dict(summary) == {(1,): 1, (2,): 1}
-    assert summary.total_ngrams_seen == 2
-
-
-def test_capacity_limited_ngram_summary_can_continue_after_capacity():
-    tokenized_texts = [
-        np.array([1, 2, 1, 2], dtype=np.uint16),
-        np.array([1, 3, 1, 3], dtype=np.uint16),
-    ]
-
-    summary = capacity_limited_ngram_summary(
-        tokenized_texts,
-        max_ngram_length=1,
-        max_unique_ngrams=2,
-        continue_after_capacity=True,
-    )
-
-    assert _summary_counts_dict(summary) == {(1,): 4, (2,): 2}
-    assert summary.total_ngrams_seen == 8
-
-
-def test_capacity_limited_ngram_summary_samples_per_document():
-    tokenized_texts = [
-        np.array([1, 2, 3, 4], dtype=np.uint16),
-        np.array([4, 3, 2, 1], dtype=np.uint16),
-    ]
-    max_ngram_length = 2
-    max_ngrams_per_document = 3
-    random_seed = 7
-
-    summary = capacity_limited_ngram_summary(
-        tokenized_texts,
-        max_ngram_length=max_ngram_length,
-        max_unique_ngrams=20,
-        max_ngrams_per_document=max_ngrams_per_document,
-        random_seed=random_seed,
-    )
-
-    rng = np.random.default_rng(random_seed)
-    expected_counts = Counter()
-    expected_total_seen = 0
-    for doc in tokenized_texts:
-        all_ngrams = _all_ngram_occurrences(doc, max_ngram_length)
-        sampled_indices = np.sort(
-            rng.choice(
-                len(all_ngrams),
-                size=max_ngrams_per_document,
-                replace=False,
-            )
-        )
-        expected_counts.update(all_ngrams[int(i)] for i in sampled_indices)
-        expected_total_seen += max_ngrams_per_document
-
-    assert _summary_counts_dict(summary) == expected_counts
-    assert summary.total_ngrams_seen == expected_total_seen
-
-
-def _expected_capacity_limited_summary(
-    documents: list[np.ndarray],
-    *,
-    max_ngram_length: int,
-    max_unique_ngrams: int,
-    num_shards: int,
-    continue_after_capacity: bool,
-) -> tuple[dict[tuple[int, ...], int], int]:
-    """Independent spec for first-k tracking, including the per-shard split."""
-    base_slots, extra_slots = divmod(max_unique_ngrams, num_shards)
-    capacities = [
-        base_slots + (shard_index < extra_slots) for shard_index in range(num_shards)
-    ]
-    occurrences: list[tuple[tuple[int, ...], int]] = []
-    for document in documents:
-        pad = int(np.iinfo(document.dtype).max)
-        for ngram_length in range(1, max_ngram_length + 1):
-            num_ngrams_of_this_len = len(document) - ngram_length + 1
-            for start in range(max(num_ngrams_of_this_len, 0)):
-                ngram = np.full(max_ngram_length, pad, dtype=document.dtype)
-                ngram[:ngram_length] = document[start : start + ngram_length]
-                ngram_hash = ngrams_module.fnv1a_hash_array_to_int64(ngram)
-                shard = (
-                    0
-                    if num_shards == 1
-                    else int(ngrams_module._shard_of_hash(ngram_hash, num_shards))
-                )
-                occurrences.append((tuple(int(token) for token in ngram), shard))
-
-    counts: list[dict[tuple[int, ...], int]] = [dict() for _ in range(num_shards)]
-    sizes = [0 for _ in range(num_shards)]
-    stop_at = [len(occurrences) for _ in range(num_shards)]
-    for shard_index, shard_counts in enumerate(counts):
-        for position, (ngram, shard) in enumerate(occurrences):
-            if shard != shard_index:
-                continue
-            if ngram in shard_counts:
-                shard_counts[ngram] += 1
-                continue
-            if sizes[shard_index] < capacities[shard_index]:
-                shard_counts[ngram] = 1
-                sizes[shard_index] += 1
-                if (
-                    not continue_after_capacity
-                    and sizes[shard_index] == capacities[shard_index]
-                ):
-                    stop_at[shard_index] = position + 1
-                    break
-                continue
-            if not continue_after_capacity:
-                stop_at[shard_index] = position + 1
-                break
-
-    merged: dict[tuple[int, ...], int] = {}
-    for shard_counts in counts:
-        merged.update(shard_counts)
-    total_ngrams_seen = len(occurrences) if continue_after_capacity else max(stop_at)
-    return merged, total_ngrams_seen
-
-
-@pytest.mark.parametrize("num_shards", [1, 3, 4])
-@pytest.mark.parametrize("continue_after_capacity", [False, True])
-@pytest.mark.parametrize("max_unique_ngrams", [7, 200])
-def test_capacity_limited_ngram_summary_follows_first_k_per_shard(
-    num_shards: int,
-    continue_after_capacity: bool,
-    max_unique_ngrams: int,
-) -> None:
-    documents = [
-        np.array([1, 2, 3, 1, 2, 4], dtype=np.uint16),
-        np.array([], dtype=np.uint16),
-        np.array([1, 2, 3, 5, 6, 7, 1], dtype=np.uint16),
-        np.array([8], dtype=np.uint16),
-    ]
-    max_ngram_length = 3
-    summary = capacity_limited_ngram_summary(
-        documents,
-        max_ngram_length=max_ngram_length,
-        max_unique_ngrams=max_unique_ngrams,
-        continue_after_capacity=continue_after_capacity,
-        num_shards=num_shards,
-    )
-    expected_counts, expected_total = _expected_capacity_limited_summary(
-        documents,
-        max_ngram_length=max_ngram_length,
-        max_unique_ngrams=max_unique_ngrams,
-        num_shards=num_shards,
-        continue_after_capacity=continue_after_capacity,
-    )
-
-    assert _summary_counts_dict(summary) == expected_counts
-    assert summary.total_ngrams_seen == expected_total
-    assert summary.hash_collisions_skipped == 0
-    assert summary.ngrams.shape[0] <= max_unique_ngrams
-    assert np.all(np.diff(summary.approximate_counts) >= 0)
-
-
-def test_sharded_capacity_limited_matches_unsharded_when_capacity_holds_everything() -> (
-    None
-):
-    documents = [
-        np.array([1, 2, 3, 1, 2, 4], dtype=np.uint32),
-        np.array([1, 2, 3, 5, 6, 7], dtype=np.uint32),
-        np.array([4, 4], dtype=np.uint32),
-    ]
-    unsharded = capacity_limited_ngram_summary(
-        documents, max_ngram_length=2, max_unique_ngrams=100, num_shards=1
-    )
-    sharded = capacity_limited_ngram_summary(
-        documents, max_ngram_length=2, max_unique_ngrams=100, num_shards=5
-    )
-
-    assert _summary_counts_dict(sharded) == _summary_counts_dict(unsharded)
-    assert sharded.total_ngrams_seen == unsharded.total_ngrams_seen
-    assert sharded.hash_collisions_skipped == 0
-
-
-def test_sharded_capacity_limited_ignores_how_documents_are_batched(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    documents = [
-        np.arange(30, dtype=np.uint32),
-        np.arange(30, 70, dtype=np.uint32),
-        np.array([0, 1, 2, 3, 0], dtype=np.uint32),
-    ]
-    one_batch = capacity_limited_ngram_summary(
-        documents,
-        max_ngram_length=3,
-        max_unique_ngrams=40,
-        num_shards=4,
-        continue_after_capacity=False,
-    )
-    monkeypatch.setattr(ngrams_module, "SHARD_BATCH_TOKEN_BUDGET", 12)
-    many_batches = capacity_limited_ngram_summary(
-        documents,
-        max_ngram_length=3,
-        max_unique_ngrams=40,
-        num_shards=4,
-        continue_after_capacity=False,
-    )
-
-    assert _summary_counts_dict(one_batch) == _summary_counts_dict(many_batches)
-    assert one_batch.total_ngrams_seen == many_batches.total_ngrams_seen
-    assert one_batch.hash_collisions_skipped == many_batches.hash_collisions_skipped
-
-
-def test_sharded_capacity_limited_continue_after_capacity_ignores_batch_size(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    documents = [np.arange(25, dtype=np.uint32), np.arange(25, dtype=np.uint32)]
-    one_batch = capacity_limited_ngram_summary(
-        documents,
-        max_ngram_length=2,
-        max_unique_ngrams=16,
-        num_shards=3,
-        continue_after_capacity=True,
-    )
-    monkeypatch.setattr(ngrams_module, "SHARD_BATCH_TOKEN_BUDGET", 8)
-    many_batches = capacity_limited_ngram_summary(
-        documents,
-        max_ngram_length=2,
-        max_unique_ngrams=16,
-        num_shards=3,
-        continue_after_capacity=True,
-    )
-
-    assert _summary_counts_dict(one_batch) == _summary_counts_dict(many_batches)
-    assert one_batch.total_ngrams_seen == many_batches.total_ngrams_seen
-    assert one_batch.ngrams.shape[0] == 16
-
-
-def test_capacity_limited_ngram_summary_validates_shard_arguments() -> None:
-    documents = [np.arange(5, dtype=np.uint32)]
-    with pytest.raises(ValueError, match="num_shards"):
-        capacity_limited_ngram_summary(documents, max_unique_ngrams=10, num_shards=0)
-    with pytest.raises(ValueError, match="max_unique_ngrams"):
-        capacity_limited_ngram_summary(documents, max_unique_ngrams=2, num_shards=3)
-    with pytest.raises(ValueError, match="max_ngrams_per_document"):
-        capacity_limited_ngram_summary(documents, max_ngrams_per_document=-1)
-
-
 def test_space_saving_ngram_summary_validates_per_document_cap() -> None:
     documents = [np.arange(5, dtype=np.uint32)]
     with pytest.raises(ValueError, match="max_ngrams_per_document"):
         space_saving_ngram_summary(documents, max_ngrams_per_document=-1)
 
 
-def test_per_document_ngram_cap_is_shared_across_summary_variants() -> None:
+def test_per_document_ngram_cap_is_consistent_across_shard_counts() -> None:
     documents = [
         np.array([1, 2, 3, 4, 5, 1, 2], dtype=np.uint32),
         np.array([4, 3, 2, 1, 8], dtype=np.uint32),
         np.array([], dtype=np.uint32),
         np.array([9, 9], dtype=np.uint32),
     ]
-    reference = capacity_limited_ngram_summary(
+    unsharded = space_saving_ngram_summary(
         documents,
         max_ngram_length=3,
-        max_unique_ngrams=500,
+        num_top_items=500,
         max_ngrams_per_document=4,
         random_seed=7,
     )
-    variants = [
-        capacity_limited_ngram_summary(
-            documents,
-            max_ngram_length=3,
-            max_unique_ngrams=500,
-            max_ngrams_per_document=4,
-            random_seed=7,
-            num_shards=3,
-        ),
-        space_saving_ngram_summary(
-            documents,
-            max_ngram_length=3,
-            num_top_items=500,
-            max_ngrams_per_document=4,
-            random_seed=7,
-        ),
-        space_saving_ngram_summary(
-            documents,
-            max_ngram_length=3,
-            num_top_items=500,
-            max_ngrams_per_document=4,
-            random_seed=7,
-            num_shards=4,
-        ),
-    ]
-    reference_counts = _summary_counts_dict(reference)
-    for summary in variants:
-        assert _summary_counts_dict(summary) == reference_counts
-        assert summary.total_ngrams_seen == reference.total_ngrams_seen
-        assert summary.hash_collisions_skipped == 0
-
-    uncapped = capacity_limited_ngram_summary(
-        documents, max_ngram_length=3, max_unique_ngrams=500
+    sharded = space_saving_ngram_summary(
+        documents,
+        max_ngram_length=3,
+        num_top_items=500,
+        max_ngrams_per_document=4,
+        random_seed=7,
+        num_shards=4,
     )
-    assert reference.total_ngrams_seen < uncapped.total_ngrams_seen
+    assert _summary_counts_dict(sharded) == _summary_counts_dict(unsharded)
+    assert sharded.total_ngrams_seen == unsharded.total_ngrams_seen
+    assert sharded.hash_collisions_skipped == 0
+
+    uncapped = space_saving_ngram_summary(
+        documents, max_ngram_length=3, num_top_items=500
+    )
+    assert unsharded.total_ngrams_seen < uncapped.total_ngrams_seen
 
 
 def test_sampled_sharded_summaries_ignore_batch_size(
@@ -678,15 +379,6 @@ def test_sampled_sharded_summaries_ignore_batch_size(
         np.arange(20, dtype=np.uint32),
         np.arange(10, 30, dtype=np.uint32),
     ]
-    one_first_k = capacity_limited_ngram_summary(
-        documents,
-        max_ngram_length=3,
-        max_unique_ngrams=400,
-        max_ngrams_per_document=5,
-        random_seed=3,
-        num_shards=3,
-        continue_after_capacity=True,
-    )
     one_space_saving = space_saving_ngram_summary(
         documents,
         max_ngram_length=3,
@@ -696,15 +388,6 @@ def test_sampled_sharded_summaries_ignore_batch_size(
         num_shards=3,
     )
     monkeypatch.setattr(ngrams_module, "SHARD_BATCH_TOKEN_BUDGET", 7)
-    many_first_k = capacity_limited_ngram_summary(
-        documents,
-        max_ngram_length=3,
-        max_unique_ngrams=400,
-        max_ngrams_per_document=5,
-        random_seed=3,
-        num_shards=3,
-        continue_after_capacity=True,
-    )
     many_space_saving = space_saving_ngram_summary(
         documents,
         max_ngram_length=3,
@@ -714,8 +397,6 @@ def test_sampled_sharded_summaries_ignore_batch_size(
         num_shards=3,
     )
 
-    assert _summary_counts_dict(one_first_k) == _summary_counts_dict(many_first_k)
-    assert one_first_k.total_ngrams_seen == many_first_k.total_ngrams_seen
     assert _summary_counts_dict(one_space_saving) == _summary_counts_dict(
         many_space_saving
     )
@@ -725,15 +406,6 @@ def test_sampled_sharded_summaries_ignore_batch_size(
 def test_max_ngrams_per_document_zero_counts_nothing() -> None:
     documents = [np.array([1, 2, 3], dtype=np.uint32)]
     summaries = [
-        capacity_limited_ngram_summary(
-            documents, max_ngrams_per_document=0, max_unique_ngrams=10
-        ),
-        capacity_limited_ngram_summary(
-            documents,
-            max_ngrams_per_document=0,
-            max_unique_ngrams=10,
-            num_shards=2,
-        ),
         space_saving_ngram_summary(
             documents, max_ngrams_per_document=0, num_top_items=10
         ),
@@ -747,57 +419,44 @@ def test_max_ngrams_per_document_zero_counts_nothing() -> None:
         assert summary.hash_collisions_skipped == 0
 
 
-def test_capacity_limited_ngram_summary_empty_input_with_shards() -> None:
-    summary = capacity_limited_ngram_summary([], max_ngram_length=4, num_shards=4)
-    assert summary.ngrams.shape[0] == 0
-    assert summary.approximate_counts.shape[0] == 0
-    assert summary.total_ngrams_seen == 0
-    assert summary.hash_collisions_skipped == 0
+@pytest.mark.parametrize("bad_len", [0, -1])
+def test_space_saving_validates_max_ngram_length(bad_len: int) -> None:
+    with pytest.raises(ValueError, match="max_ngram_length"):
+        space_saving_ngram_summary([], max_ngram_length=bad_len, num_top_items=10)
+    with pytest.raises(ValueError, match="max_ngram_length"):
+        space_saving_ngram_summary(
+            [np.array([1, 2], dtype=np.uint32)],
+            max_ngram_length=bad_len,
+            num_top_items=10,
+        )
 
 
-def test_bow_matrix_respects_numba_threads_and_reuses_executor(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    docs = [np.array([i % 5, (i + 1) % 5, 2], dtype=np.uint32) for i in range(25)]
-    ref_uni = bow_matrix_unigrams(docs, vocab_size=5, num_workers=1, progress_bar=False)
-    ngram_map = ngrams_module.NumbaTypedDict.empty(
-        key_type=ngrams_module.numba.int64, value_type=ngrams_module.numba.uint32
-    )
-    pad = np.iinfo(np.uint32).max
-    for idx in range(5):
-        ngram_map[
-            ngrams_module.fnv1a_hash_array_to_int64(
-                np.array([idx, pad], dtype=np.uint32)
-            )
-        ] = np.uint32(idx)
-    ref_ng = bow_matrix_ngrams(
-        docs,
-        max_ngram_length=2,
-        ngram_hash_to_idx=ngram_map,
-        num_workers=1,
-        progress_bar=False,
-    )
+def test_space_saving_and_merge_reject_out_of_u32_range_tokens() -> None:
+    with pytest.raises(ValueError, match="non-negative"):
+        space_saving_ngram_summary(
+            [np.array([-1, 2], dtype=np.int64)], max_ngram_length=2, num_top_items=10
+        )
+    with pytest.raises(ValueError, match="must be <"):
+        space_saving_ngram_summary(
+            [np.array([1, 2**32], dtype=np.int64)],
+            max_ngram_length=2,
+            num_top_items=10,
+        )
 
-    monkeypatch.setattr(ngrams_module.numba, "get_num_threads", lambda: 3)
-    par_uni = bow_matrix_unigrams(
-        (d for d in docs),
-        vocab_size=5,
-        num_workers=-1,
-        worker_chunksize=4,
-        progress_bar=False,
+    bad_neg = NgramSummary(
+        ngrams=np.array([[-1, 2]], dtype=np.int64),
+        approximate_counts=np.array([1], dtype=np.int64),
+        total_ngrams_seen=1,
+        hash_collisions_skipped=0,
     )
-    par_ng = bow_matrix_ngrams(
-        (d for d in docs),
-        max_ngram_length=2,
-        ngram_hash_to_idx=ngram_map,
-        num_workers=-1,
-        worker_chunksize=4,
-        progress_bar=False,
+    with pytest.raises(ValueError, match="non-negative"):
+        merge_summaries([bad_neg], num_top_items=10)
+
+    bad_big = NgramSummary(
+        ngrams=np.array([[1, 2**32]], dtype=np.int64),
+        approximate_counts=np.array([1], dtype=np.int64),
+        total_ngrams_seen=1,
+        hash_collisions_skipped=0,
     )
-    np.testing.assert_array_equal(par_uni.toarray(), ref_uni.toarray())
-    np.testing.assert_array_equal(par_ng.toarray(), ref_ng.toarray())
-    assert ngrams_module._get_bow_executor(3) is ngrams_module._BOW_EXECUTORS[3]
-    empty_mat = bow_matrix_ngrams(
-        [], max_ngram_length=2, ngram_hash_to_idx=ngram_map, progress_bar=False
-    )
-    assert empty_mat.shape == (0, 5) and empty_mat.data is not empty_mat.indices
+    with pytest.raises(ValueError, match="must be <"):
+        merge_summaries([bad_big], num_top_items=10)

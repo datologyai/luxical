@@ -2,20 +2,20 @@ from __future__ import annotations
 
 import logging
 import math
-from typing import Any, NamedTuple, Sequence, TypeVar
+from typing import TYPE_CHECKING, Any, NamedTuple, Sequence, TypeVar
 
-import numba
 import numpy as np
 import torch
-from numba.typed import Dict as NumbaTypedDict
 from numpy.typing import NDArray
 
 from luxical.lexical_features import LexicalFeatureExtractor
 from luxical.model import LuxicalEmbeddingModel
-from luxical.ngrams import NgramSummary, build_ngram_hash_to_idx_map
 from luxical.sparse_to_dense import EmbeddingTierSpec, SparseToDenseNetwork
 from luxical.thermal import ThermalEmbeddingLayout
 from luxical.tokenization import ArrowTokenizer
+
+if TYPE_CHECKING:
+    from luxical.ngrams import NgramSummary
 
 logger = logging.getLogger(__name__)
 T_Token = TypeVar("T_Token", bound=np.integer[Any])
@@ -235,12 +235,6 @@ def build_model_from_ngram_summary(
                 f"Trimmed embedding_tiers to match selected vocabulary of {kept_ngrams.shape[0]:,d} ngrams: {fitted_tiers}."
             )
 
-    ngram_index_by_hash = NumbaTypedDict.empty(
-        key_type=numba.types.int64,
-        value_type=numba.types.uint32,
-        n_keys=len(kept_ngrams),
-    )
-    build_ngram_hash_to_idx_map(kept_ngrams, ngram_index_by_hash)
     if use_idf_scaling:
         idf_values = (np.log(ngram_counts.sum()) - np.log(ngram_counts)).astype(
             np.float32
@@ -254,9 +248,8 @@ def build_model_from_ngram_summary(
         logger.info(
             f"IDF scaling disabled; using uniform weights for {len(ngram_counts):,d} ngrams."
         )
-    lexical_features = LexicalFeatureExtractor(
+    lexical_features = LexicalFeatureExtractor.from_vocabulary_ngrams(
         vocabulary_ngrams=kept_ngrams,
-        ngram_index_by_hash=ngram_index_by_hash,
         idf_values=idf_values,
     )
 

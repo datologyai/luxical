@@ -5,13 +5,11 @@ from __future__ import annotations
 from pathlib import Path
 from unittest.mock import patch
 
-import numba
 import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 import torch
-from numba.typed import Dict as NumbaTypedDict
 from numpy.typing import NDArray
 
 from embeval.finetune import (
@@ -41,7 +39,6 @@ from embeval.tasks.multilabel_classification.eval import (
 from luxical.checkpoints import _dense_layers_as_numpy, load_model
 from luxical.lexical_features import LexicalFeatureExtractor
 from luxical.model import LuxicalEmbeddingModel
-from luxical.ngrams import build_ngram_hash_to_idx_map
 from luxical.sparse_to_dense import EmbeddingTierSpec, SparseToDenseNetwork
 from luxical.thermal import ThermalEmbeddingLayout
 from luxical.tokenization import ArrowTokenizer
@@ -71,8 +68,6 @@ def _tiny_embedder(
     embedding_tiers: tuple[EmbeddingTierSpec, ...] | None = None,
 ) -> LuxicalEmbeddingModel:
     vocabulary_ngrams = np.array([[1], [2], [3], [4], [5]], dtype=np.uint32)
-    ngram_index_by_hash = NumbaTypedDict.empty(numba.types.int64, numba.types.uint32)
-    build_ngram_hash_to_idx_map(vocabulary_ngrams, ngram_index_by_hash)
     generator = np.random.default_rng(0)
     layout = ThermalEmbeddingLayout((0.1, 1.0), output_dim) if thermal else None
     if embedding_tiers is None:
@@ -99,9 +94,8 @@ def _tiny_embedder(
     )
     return LuxicalEmbeddingModel(
         tokenizer=ArrowTokenizer(_TOKENIZER_JSON),
-        lexical_feature_extractor=LexicalFeatureExtractor(
+        lexical_feature_extractor=LexicalFeatureExtractor.from_vocabulary_ngrams(
             vocabulary_ngrams=vocabulary_ngrams,
-            ngram_index_by_hash=ngram_index_by_hash,
             idf_values=np.array([1.1, 0.9, 1.3, 1.0, 0.8], dtype=np.float32),
         ),
         dense_projector=projector,
@@ -110,8 +104,8 @@ def _tiny_embedder(
 
 
 def _ngram_map(embedder: LuxicalEmbeddingModel) -> dict[int, int]:
-    mapping = embedder.lexical_feature_extractor.ngram_index_by_hash
-    return {int(key): int(mapping[key]) for key in mapping.keys()}
+    keys, vals = embedder.lexical_feature_extractor.unpacked_ngram_map
+    return {int(key): int(val) for key, val in zip(keys, vals, strict=True)}
 
 
 def _write_embedding_parquet(

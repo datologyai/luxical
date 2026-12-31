@@ -47,7 +47,7 @@ written as a **directory** containing `tokenizer.json` and `model.safetensors`
 (`safetensors` format). Legacy native single-file `.npz` checkpoints remain loadable
 for migration.
 
-We currently support MacOS and Linux and Python versions 3.11, 3.12, 3.13, and 3.14. These limitations are due to the inclusion of compiled Rust extension code via the included `arrow-tokenize` package.
+We currently support MacOS and Linux and Python versions 3.11, 3.12, 3.13, and 3.14. These limitations are due to the inclusion of compiled Rust extension code (`luxical._native`).
 
 ### Using `sentence-transformers` or HuggingFace `transformers`
 
@@ -373,12 +373,11 @@ When running inside **Docker or Kubernetes on a slice of a larger host** (e.g., 
 Rather than mutating global runtime state behind other libraries' backs, Luxical honors the standard environment variables of its underlying runtimes (set before starting Python):
 
 ```shell
-export RAYON_NUM_THREADS=8   # Rust Rayon pool in arrow_tokenize (model.tokenize)
-export NUMBA_NUM_THREADS=8   # Numba parallel kernels (TF-IDF, shard_csr) + default BoW worker pool
+export RAYON_NUM_THREADS=8   # Rust Rayon pool in luxical._native (tokenization, TF-IDF, shard_csr, n-gram summaries)
 export OMP_NUM_THREADS=8     # PyTorch CPU intra-op pool (EmbeddingBag / MLP on CPU) and PyArrow
 ```
 
-During GPU training—where the dense forward/backward pass runs on CUDA while CPU cores handle tokenization and lexical featurization—you can keep `RAYON_NUM_THREADS` / `NUMBA_NUM_THREADS` matched to your container's CPU budget and call `torch.set_num_threads(1)` (or `2`) so idle PyTorch CPU threads stay out of the way.
+During GPU training—where the dense forward/backward pass runs on CUDA while CPU cores handle tokenization and lexical featurization—you can keep `RAYON_NUM_THREADS` matched to your container's CPU budget and call `torch.set_num_threads(1)` (or `2`) so idle PyTorch CPU threads stay out of the way.
 
 ## Development
 
@@ -387,48 +386,38 @@ During GPU training—where the dense forward/backward pass runs on CUDA while C
 - Install `just` and set up the dev environment:
   - macOS: `brew install just`
   - Ubuntu: `sudo apt-get install -y just`
-- For Rust builds (`arrow_tokenize`):
+- For Rust builds (`luxical._native`):
   - macOS: install the Rust toolchain locally.
   - Linux wheels: Docker is required for manylinux targets.
 - Helpful commands:
   - `just help` — list tasks
   - `just setup-dev` — create the Python env for development
-  - `just lint` — autoformat, lint (with autofix), and typecheck
-  - `just test` — run tests
+  - `just build-native` — rebuild the Rust extension in-place (release mode)
+  - `just lint` — check Rust (`cargo fmt`, `cargo clippy`) and Python (`ruff`, `pyright`)
+  - `just test` — run Rust (`cargo test`) and Python (`pytest`) tests
 
 
 ### Release Checklist
-1) Choose patch/minor/major version. Versions may be separate for `luxical` and `arrow-tokenize`.
-2) Bump version(s):
-   - for luxical: edit `src/luxical/__about__.py`.
-   - for arrow_tokenize: edit `arrow_tokenize/Cargo.toml`.
-3) Update `README.md` with a dated entry for Luxical updates. Update the Release Notes section of `arrow_tokenize/README.md` for arrow_tokenize updates.
-4) Build wheels (see below)
-5) Publish to PyPI (see below)
-6) Optional: tag versions and push tags, e.g. `git tag vX.Y.Z` or `git tag arrow-tokenize-vA.B.C` followed by `git push --tags`.
+1) Choose patch/minor/major version.
+2) Bump version in `Cargo.toml` (`[package].version = "X.Y.Z"`; `pyproject.toml` reads it dynamically via `maturin`).
+3) Update `README.md` with a dated entry for Luxical updates.
+4) Build wheels (see below).
+5) Publish to PyPI (see below).
+6) Optional: tag version and push tags, e.g. `git tag vX.Y.Z` followed by `git push --tags`.
 
-For steps 4 & 5 you would run `just clean build-luxical publish-wheel-luxical` to release a `luxical`-only change, or `just clean build-arrow-tokenize build-luxical publish-wheel-arrow-tokenize publish-wheel-luxical` to ship an update to both `arrow-tokenize` and `luxical` (e.g. updating the `arrow-tokenize` code and then updating `luxical` to use the new version of `arrow-tokenize`).
+For steps 4 & 5 you would run `just clean build-all-wheels publish-wheel-luxical`.
 
 ### Versioning
-Version sources are in code, and builds read from those sources when creating wheels.
-
-- luxical
-  - Source of truth: `src/luxical/__about__.py:1` → `__version__ = "X.Y.Z"`
-  - Runtime API: `from luxical import __version__`
-
-- arrow_tokenize (Rust extension)
-  - Source of truth: `arrow_tokenize/Cargo.toml` → `[package].version = "A.B.C"`
-  - Runtime API: `import arrow_tokenize as at; at.__version__`
+`Cargo.toml` is the single source of truth for the `luxical` version (`[package].version = "X.Y.Z"`), and `from luxical import __version__` reads it from installed package metadata.
 
 ### Building Wheels
 
-For the core Luxical codebase (in `src`):
+`luxical` ships `abi3-py311` wheels (one wheel per OS/arch covers CPython 3.11+):
 - Local wheel: `just build-luxical`
+- macOS wheels (`aarch64` + `x86_64`): `just build-luxical-macos-local`
+- Linux wheels via Docker (`x86_64` + `aarch64`): `just build-luxical-linux-cross`
+- All wheels: `just build-all-wheels`
 - Publish to the configured index: `just publish-wheel-luxical`
-
-For the `arrow-tokenize` Rust extension:
-- macOS local wheels: `just build-arrow-tokenize-macos-local`
-- Linux wheels via Docker: `just build-arrow-tokenize-linux-cross`
 
 ### Pushing to PyPI
 
@@ -448,7 +437,6 @@ Get an API token from PyPI (under the [account settings](https://pypi.org/manage
 
 ``` shell
 just publish-wheel-luxical
-just publish-wheel-arrow-tokenize
 ```
 
 ## Release Notes
