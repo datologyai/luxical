@@ -56,21 +56,31 @@ def fit_tiers_to_vocab_size(
 def octave_embedding_tiers(
     vocab_size: int,
     *,
-    head_vocab_size: int,
-    head_dim: int,
-    head_shards: int,
-    step_dim: int,
-    min_dim: int,
-    target_octave_output_dim: int,
+    head_vocab_size: int = 32_000,
+    head_dim: int = 480,
+    head_shards: int = 1,
+    dim_decay: float = 0.82,
+    dim_multiple: int = 16,
+    min_dim: int = 96,
+    target_octave_output_dim: int = 1,
+    step_dim: int | None = None,
 ) -> tuple[EmbeddingTierSpec, ...]:
-    """Construct Zipf-octave frequency-tiered specs ordered most-frequent first."""
+    """Construct Zipf-octave frequency-tiered specs ordered most-frequent first.
+
+    By default, per-tier vector width decays geometrically by ``dim_decay`` per
+    doubling octave (rounded to multiples of ``dim_multiple`` and floored at
+    ``min_dim``), matching the sublinear Luxical 2.0 tier schedule. Passing
+    ``step_dim`` selects a legacy linear per-octave step instead.
+    """
     if (
         vocab_size < 1
         or head_vocab_size < 1
         or min_dim < 1
         or head_dim < min_dim
         or head_shards < 1
-        or step_dim < 0
+        or dim_multiple < 1
+        or not (0.0 < dim_decay <= 1.0)
+        or (step_dim is not None and step_dim < 0)
         or target_octave_output_dim < 1
     ):
         raise ValueError("Invalid octave_embedding_tiers parameters.")
@@ -80,7 +90,13 @@ def octave_embedding_tiers(
     width, octave = head_vocab_size, 1
     while remaining > 0:
         take = min(remaining, width)
-        dim = max(min_dim, head_dim - octave * step_dim)
+        if step_dim is not None:
+            raw_dim = head_dim - octave * step_dim
+        else:
+            raw_dim = (
+                round(head_dim * (dim_decay**octave) / dim_multiple) * dim_multiple
+            )
+        dim = max(min_dim, raw_dim)
         shards = max(1, round(target_octave_output_dim / dim))
         tiers.append(EmbeddingTierSpec(take, dim, shards))
         remaining -= take
