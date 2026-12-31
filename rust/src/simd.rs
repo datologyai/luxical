@@ -68,18 +68,17 @@ fn widen_fma_v3(
 
     let s = simd.splat_f32s(scale);
     let (blocks, tail) = V3::as_mut_simd_f32s(dst);
-    let mut byte_chunks = src.chunks_exact(8);
+    let (bytes, rest) = src.as_chunks::<8>();
     let base = bias.map(|values| {
         let (head, end) = V3::as_simd_f32s(values);
         (&head[..blocks.len()], &end[..tail.len()])
     });
-    for (i, (out, chunk)) in blocks.iter_mut().zip(&mut byte_chunks).enumerate() {
-        let bytes: [u8; 8] = chunk.try_into().unwrap();
-        let v = load_u8x8_as_f32x8_v3(simd, bytes);
+    for (i, (out, &q)) in blocks.iter_mut().zip(bytes).enumerate() {
+        let v = load_u8x8_as_f32x8_v3(simd, q);
         let add = base.map_or(*out, |(head, _)| head[i]);
         *out = simd.mul_add_f32s(v, s, add);
     }
-    for (i, (out, &q)) in tail.iter_mut().zip(byte_chunks.remainder()).enumerate() {
+    for (i, (out, &q)) in tail.iter_mut().zip(rest).enumerate() {
         *out = (q as f32).mul_add(scale, base.map_or(*out, |(_, end)| end[i]));
     }
 }
