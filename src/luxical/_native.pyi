@@ -130,7 +130,7 @@ def embedding_bag_u8_cpu(
     offsets: NDArray[np.int64],
     weights: NDArray[np.float32],
 ) -> NDArray[np.float32]: ...
-def mingru_wg1_cpu(
+def sequence_encoder_cpu(
     featurizer: NativeFeaturizer | None,
     flat_tokens: NDArray[np.uint32],
     doc_offsets: NDArray[np.int64],
@@ -141,7 +141,7 @@ def mingru_wg1_cpu(
     proj_bias: NDArray[np.float32],
     oov_row: NDArray[np.float32],
     state_dim: int,
-    max_order: int = 0,
+    max_ngram_order: int = 0,
     max_tokens: int | None = None,
     num_threads: int = 0,
     total_vocab: int | None = None,

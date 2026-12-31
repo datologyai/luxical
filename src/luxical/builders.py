@@ -11,7 +11,7 @@ from numpy.typing import NDArray
 
 from luxical.lexical_features import LexicalFeatureExtractor
 from luxical.model import LuxicalEmbeddingModel
-from luxical.seq_branch import MinGRUConfig, WriteGatedMinGRUBranch
+from luxical.sequence import SequenceEncoder, SequenceEncoderConfig
 from luxical.sparse_to_dense import EmbeddingTierSpec, SparseToDenseNetwork
 from luxical.thermal import ThermalEmbeddingLayout
 from luxical.tokenization import ArrowTokenizer
@@ -153,7 +153,7 @@ def initialize_dense_network(
     embedding_dim: int | None = None,
     num_embedding_shards: int = 1,
     embedding_tiers: Sequence[EmbeddingTierSpec] | None = None,
-    seq_branch: WriteGatedMinGRUBranch | None = None,
+    sequence_encoder: SequenceEncoder | None = None,
     device: torch.device = torch.device("cpu"),
     dtype: torch.dtype = torch.float32,
     seed: int = 0,
@@ -178,7 +178,7 @@ def initialize_dense_network(
         tiers = (EmbeddingTierSpec(input_dim, embedding_dim, num_embedding_shards),)
 
     bag_out_dim = sum(t.output_dim for t in tiers)
-    seq_out_dim = seq_branch.output_dim if seq_branch is not None else 0
+    seq_out_dim = sequence_encoder.output_dim if sequence_encoder is not None else 0
     tier_desc = " + ".join(
         f"{t.vocab_size:,d}:({t.num_shards}x{t.embedding_dim}d)" for t in tiers
     )
@@ -216,7 +216,7 @@ def initialize_dense_network(
         embedding_tiers=tiers,
         tier_layers=tier_layers,
         dense_layers=dense_layers,
-        seq_branch=seq_branch,
+        sequence_encoder=sequence_encoder,
     )
 
 
@@ -232,7 +232,7 @@ def build_model_from_ngram_summary(
     dense_layer_init_seed: int = 0,
     use_idf_scaling: bool = True,
     thermal_temperatures: Sequence[float] | None = None,
-    seq_config: MinGRUConfig | None = None,
+    sequence_encoder_config: SequenceEncoderConfig | None = None,
 ) -> LuxicalEmbeddingModel:
     if not mlp_dims:
         raise ValueError("mlp_dims must specify at least one dense layer.")
@@ -273,8 +273,8 @@ def build_model_from_ngram_summary(
         idf_values=idf_values,
     )
 
-    seq_branch: WriteGatedMinGRUBranch | None = None
-    if seq_config is not None:
+    sequence_encoder: SequenceEncoder | None = None
+    if sequence_encoder_config is not None:
         if fitted_tiers is not None:
             resolved_tiers = fitted_tiers
         else:
@@ -284,8 +284,8 @@ def build_model_from_ngram_summary(
                     kept_ngrams.shape[0], embedding_dim, num_embedding_shards
                 ),
             )
-        seq_branch = WriteGatedMinGRUBranch(
-            config=seq_config,
+        sequence_encoder = SequenceEncoder(
+            config=sequence_encoder_config,
             vocab_size=_tokenizer_vocab_size(tokenizer),
             vocabulary_ngrams=lexical_features.vocabulary_ngrams,
             idf_values=lexical_features.idf_values,
@@ -299,7 +299,7 @@ def build_model_from_ngram_summary(
         embedding_dim=embedding_dim,
         num_embedding_shards=num_embedding_shards,
         embedding_tiers=fitted_tiers,
-        seq_branch=seq_branch,
+        sequence_encoder=sequence_encoder,
         seed=dense_layer_init_seed,
     )
     if thermal_layout is not None:

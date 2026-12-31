@@ -1,7 +1,7 @@
 //! Shared low-level SIMD and prefetch primitives for Luxical's Rust CPU kernels.
 //!
 //! # Kernel Engineering Principles
-//! - **Single source of truth**: `embedding_bag_u8_cpu` and `mingru_wg1_cpu` share
+//! - **Single source of truth**: `embedding_bag_u8_cpu` and `sequence_encoder_cpu` share
 //!   the same `u8 -> f32` dequantize-FMA, scalar-bias, and cache-line prefetch helpers
 //!   rather than duplicating platform intrinsics.
 //! - **Runtime x86-64 AVX2+FMA and aarch64 NEON with portable `pulp` fallback**:

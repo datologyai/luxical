@@ -23,7 +23,7 @@ from luxical.quantization import (
 
 if TYPE_CHECKING:
     from luxical._native import NativeFeaturizer, ShardedCsrTuple
-    from luxical.seq_branch import WriteGatedMinGRUBranch
+    from luxical.sequence import SequenceEncoder
 
 
 @dataclass(frozen=True)
@@ -595,7 +595,7 @@ class QuantizedSparseTieredEmbeddingBag(nn.Module):
 
 
 class SparseToDenseNetwork(nn.Module):
-    """Feedforward projection from :class:`SparseTieredEmbeddingBag` (and optional WG1 sequence branch) through ReLU MLP layers."""
+    """Feedforward projection from :class:`SparseTieredEmbeddingBag` (and optional :class:`SequenceEncoder`) through ReLU MLP layers."""
 
     def __init__(
         self,
@@ -607,7 +607,7 @@ class SparseToDenseNetwork(nn.Module):
         embedding_bag_dtype: torch.dtype | None = None,
         tier_scales: Sequence[torch.Tensor] | None = None,
         tier_biases: Sequence[torch.Tensor] | None = None,
-        seq_branch: WriteGatedMinGRUBranch | None = None,
+        sequence_encoder: SequenceEncoder | None = None,
     ) -> None:
         super().__init__()
         if not dense_layers:
@@ -616,7 +616,7 @@ class SparseToDenseNetwork(nn.Module):
             _legacy_embedding_relu
             and (len(embedding_tiers) != 1 or embedding_tiers[0].num_shards != 1)
         )
-        assert not (_legacy_embedding_relu and seq_branch is not None)
+        assert not (_legacy_embedding_relu and sequence_encoder is not None)
 
         torch_tier_layers = _as_2d_torch_layers(tier_layers)
         assert (tier_scales is None) == (tier_biases is None)
@@ -640,10 +640,10 @@ class SparseToDenseNetwork(nn.Module):
                 embedding_tiers=embedding_tiers,
                 weight_dtype=embedding_bag_dtype,
             )
-        self.seq_branch = seq_branch
+        self.sequence_encoder = sequence_encoder
         dense_torch_layers = _as_2d_torch_layers(dense_layers)
         out_dim = self.embedding_bag.output_dim + (
-            seq_branch.output_dim if seq_branch is not None else 0
+            sequence_encoder.output_dim if sequence_encoder is not None else 0
         )
         for next_layer in dense_torch_layers:
             if out_dim != next_layer.shape[1]:
@@ -670,8 +670,14 @@ class SparseToDenseNetwork(nn.Module):
         unexpected_keys: list[str],
         error_msgs: list[str],
     ) -> None:
-        if self.seq_branch is not None:
-            self.seq_branch.invalidate_folded_cache()
+        if (
+            self.sequence_encoder is not None
+            and self.sequence_encoder.lookup_table is not None
+        ):
+            raise RuntimeError(
+                "Cannot load weights into SparseToDenseNetwork while sequence_encoder.lookup_table "
+                "is populated. Call sequence_encoder.clear_lookup_table() first."
+            )
         super()._load_from_state_dict(
             state_dict,
             prefix,
@@ -685,16 +691,16 @@ class SparseToDenseNetwork(nn.Module):
     def lexical_and_fusion_parameters(self) -> list[nn.Parameter]:
         """Parameters optimized with the base Luxical learning rate (bag, fusion norm/scale, MLP)."""
         params: list[nn.Parameter] = list(self.embedding_bag.parameters())
-        if self.seq_branch is not None:
-            params.extend(self.seq_branch.fusion_parameters())
+        if self.sequence_encoder is not None:
+            params.extend(self.sequence_encoder.fusion_parameters())
         params.extend(self.dense_layers.parameters())
         return params
 
-    def seq_branch_parameters(self) -> list[nn.Parameter]:
-        """Sequence backbone parameters (empty for pure-BoW models)."""
-        if self.seq_branch is None:
+    def sequence_encoder_parameters(self) -> list[nn.Parameter]:
+        """Sequence encoder backbone parameters (empty for pure-BoW models)."""
+        if self.sequence_encoder is None:
             return []
-        return self.seq_branch.seq_parameters()
+        return self.sequence_encoder.encoder_parameters()
     def _with_embedding_bag(
         self, embedding_bag: TieredEmbeddingBag
     ) -> SparseToDenseNetwork:
@@ -702,14 +708,19 @@ class SparseToDenseNetwork(nn.Module):
         nn.Module.__init__(clone)
         clone._legacy_embedding_relu = self._legacy_embedding_relu
         clone.embedding_bag = embedding_bag
-        clone.seq_branch = (
-            copy.deepcopy(self.seq_branch) if self.seq_branch is not None else None
+        clone.sequence_encoder = (
+            copy.deepcopy(self.sequence_encoder)
+            if self.sequence_encoder is not None
+            else None
         )
         clone.dense_layers = self.dense_layers
         if embedding_bag.is_quantized:
             clone.eval()
-            if clone.seq_branch is not None and embedding_bag.device.type == "cpu":
-                clone.seq_branch.fold_for_cpu(embedding_bag)
+            if (
+                clone.sequence_encoder is not None
+                and embedding_bag.device.type == "cpu"
+            ):
+                clone.sequence_encoder.build_lookup_table(embedding_bag)
         return clone
 
     def with_quantized_embedding_bag(self) -> SparseToDenseNetwork:
@@ -750,9 +761,9 @@ class SparseToDenseNetwork(nn.Module):
                 f"{s.vocab_size}:{s.num_shards}×{s.embedding_dim}" for s in tiers
             )
             dims = [f"{self.input_dim} --[{desc}]--> {self.embedding_bag.output_dim}"]
-        if self.seq_branch is not None:
+        if self.sequence_encoder is not None:
             dims[-1] = (
-                f"{dims[-1]} + WG1({self.seq_branch.state_dim}d->{self.seq_branch.output_dim})"
+                f"{dims[-1]} + SequenceEncoder({self.sequence_encoder.state_dim}d->{self.sequence_encoder.output_dim})"
             )
         dims.extend(str(int(layer.shape[0])) for layer in self.dense_layers)
         return f"SparseToDenseNetwork(architecture={' → '.join(dims)}, mlp_layers={len(self.dense_layers)}, device={self.device!r})"
@@ -770,12 +781,12 @@ class SparseToDenseNetwork(nn.Module):
         if self._legacy_embedding_relu:
             hidden = torch.relu(hidden)
         hidden = F.normalize(hidden, dim=-1)
-        if self.seq_branch is not None:
+        if self.sequence_encoder is not None:
             if batch.flat_tokens is None or batch.doc_offsets is None:
                 raise ValueError(
                     "Hybrid SparseToDenseNetwork requires flat_tokens and doc_offsets on ShardedCsrBatch."
                 )
-            z_seq = self.seq_branch.forward_ragged(
+            z_seq = self.sequence_encoder.forward_ragged(
                 batch.flat_tokens,
                 batch.doc_offsets,
                 self.embedding_bag,

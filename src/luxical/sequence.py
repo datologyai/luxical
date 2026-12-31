@@ -1,4 +1,4 @@
-"""Write-Gated Signed MinGRU (`WG1`) sequence branch with Pre-Sum Static LN and exact DocQueryPool."""
+"""Bidirectional gated linear-recurrence sequence encoder with tied n-gram embeddings and document-query pooling."""
 
 from __future__ import annotations
 
@@ -13,10 +13,10 @@ import torch.nn as nn
 import torch.nn.functional as F
 from numpy.typing import NDArray
 
-from luxical._native import NativeFeaturizer, mingru_wg1_cpu
-from luxical._triton_mingru import (
+from luxical._native import NativeFeaturizer, sequence_encoder_cpu
+from luxical._triton_sequence import (
     triton_scaled_layernorm,
-    triton_wg1_fused_scan_and_pool,
+    triton_sequence_scan_and_pool,
 )
 from luxical.sparse_to_dense import (
     EmbeddingTierSpec,
@@ -28,7 +28,7 @@ from luxical.sparse_to_dense import (
 
 DEFAULT_MIN_HALF_LIFE = 4.0
 DEFAULT_MAX_HALF_LIFE = 512.0
-DEFAULT_FOLD_CHUNK_SIZE = 16_384
+DEFAULT_LOOKUP_TABLE_CHUNK_SIZE = 16_384
 _EMPTY_NGRAM_TOKEN = np.uint32(0xFFFFFFFF)
 _FNV_OFFSET_BASIS_U64 = np.uint64(14_695_981_039_346_656_037)
 _FNV_OFFSET_BASIS_I64 = int(_FNV_OFFSET_BASIS_U64.view(np.int64))
@@ -50,37 +50,40 @@ def _init_order_weights(max_order: int) -> list[float]:
 
 
 @dataclass(frozen=True)
-class MinGRUConfig:
-    """Configuration for the Write-Gated Signed MinGRU (`WG1`) sequence branch.
+class SequenceEncoderConfig:
+    """Configuration for :class:`SequenceEncoder`.
 
-    Note: The fused CUDA Triton WG1 kernel holds the full `state_dim` state vector in a
-    single CTA (`BLOCK_D <= 512`) so DocQueryPool reductions stay intra-CTA. Setting
-    `state_dim > 512` falls back to sequential PyTorch and will be substantially slower on GPU.
+    Note: The fused CUDA Triton scan kernel holds the full ``state_dim`` state vector in a
+    single CTA (``BLOCK_D <= 512``) so document-query pooling reductions stay intra-CTA.
+    Setting ``state_dim > 512`` falls back to sequential PyTorch and will be substantially
+    slower on GPU.
     """
 
-    tok_dim: int = 256
+    token_dim: int = 256
     state_dim: int = 256
-    max_order: int = 5
+    max_ngram_order: int = 5
     max_tokens: int | None = 1024
-    seq_max_vocab: int = 0
-    seq_scale_init: float = 1.0
+    max_vocab_size: int = 0
+    output_scale_init: float = 1.0
 
     def __post_init__(self) -> None:
-        if self.tok_dim < 1:
-            raise ValueError(f"tok_dim must be >= 1, got {self.tok_dim}")
+        if self.token_dim < 1:
+            raise ValueError(f"token_dim must be >= 1, got {self.token_dim}")
         if self.state_dim < 1:
             raise ValueError(f"state_dim must be >= 1, got {self.state_dim}")
-        if self.max_order < 1:
-            raise ValueError(f"max_order must be >= 1, got {self.max_order}")
+        if self.max_ngram_order < 1:
+            raise ValueError(
+                f"max_ngram_order must be >= 1, got {self.max_ngram_order}"
+            )
         if self.max_tokens is not None and self.max_tokens < 1:
             raise ValueError(f"max_tokens must be >= 1 or None, got {self.max_tokens}")
-        if self.seq_max_vocab < 0:
-            raise ValueError(f"seq_max_vocab must be >= 0, got {self.seq_max_vocab}")
+        if self.max_vocab_size < 0:
+            raise ValueError(f"max_vocab_size must be >= 0, got {self.max_vocab_size}")
 
 
 @dataclass(frozen=True)
-class FoldedMinGRUTable:
-    """Live-folded per-row asymmetric `uint8` table (`5*D + 2` columns) for Rust CPU inference."""
+class SequenceLookupTable:
+    """Precomputed per-row asymmetric ``uint8`` lookup table (``5*D + 2`` columns) for fast CPU inference."""
 
     qtable: NDArray[np.uint8]
     scales: NDArray[np.float32]
@@ -164,17 +167,17 @@ class TiedNgramEmbedder(nn.Module):
         self,
         *,
         vocab_size: int,
-        tok_dim: int,
+        token_dim: int,
         vocabulary_ngrams: NDArray[np.integer[Any]],
         idf_values: NDArray[np.float32],
         tier_specs: Sequence[EmbeddingTierSpec],
-        max_order: int = 5,
-        seq_max_vocab: int = 0,
+        max_ngram_order: int = 5,
+        max_vocab_size: int = 0,
         init_seed: int = 0,
     ) -> None:
         super().__init__()
-        if max_order < 1:
-            raise ValueError(f"max_order must be >= 1, got {max_order}")
+        if max_ngram_order < 1:
+            raise ValueError(f"max_ngram_order must be >= 1, got {max_ngram_order}")
         if vocab_size < 1:
             raise ValueError(f"vocab_size must be >= 1, got {vocab_size}")
 
@@ -182,14 +185,16 @@ class TiedNgramEmbedder(nn.Module):
         if vocab_u32.ndim != 2:
             raise ValueError(f"vocabulary_ngrams must be 2D, got {vocab_u32.shape}")
         total_vocab, width = vocab_u32.shape
-        eff_max_order = min(max_order, width)
+        eff_max_order = min(max_ngram_order, width)
 
         self.vocab_size = int(vocab_size)
-        self.tok_dim = int(tok_dim)
-        self.max_order = int(eff_max_order)
-        self.seq_max_vocab = int(seq_max_vocab)
+        self.token_dim = int(token_dim)
+        self.max_ngram_order = int(eff_max_order)
+        self.max_vocab_size = int(max_vocab_size)
         self.total_vocab = int(total_vocab)
-        self.min_vidx = max(0, total_vocab - seq_max_vocab) if seq_max_vocab > 0 else 0
+        self.min_vidx = (
+            max(0, total_vocab - max_vocab_size) if max_vocab_size > 0 else 0
+        )
 
         ranges = tier_index_ranges(tier_specs)
         self.tier_ranges = ranges
@@ -203,7 +208,7 @@ class TiedNgramEmbedder(nn.Module):
         gen = torch.Generator(device="cpu").manual_seed(init_seed + 409)
         tier_projs = nn.ModuleList()
         for spec in tier_specs:
-            proj = nn.Linear(int(spec.embedding_dim), tok_dim, bias=False)
+            proj = nn.Linear(int(spec.embedding_dim), token_dim, bias=False)
             with torch.no_grad():
                 proj.weight.normal_(
                     mean=0.0,
@@ -213,11 +218,11 @@ class TiedNgramEmbedder(nn.Module):
             tier_projs.append(proj)
         self.tier_projs = tier_projs
 
-        self.oov_emb = nn.Parameter(torch.zeros(tok_dim, dtype=torch.float32))
+        self.oov_emb = nn.Parameter(torch.zeros(token_dim, dtype=torch.float32))
         self.order_weights = nn.Parameter(
             torch.tensor(_init_order_weights(eff_max_order), dtype=torch.float32)
         )
-        self.emb_norm = nn.LayerNorm(tok_dim)
+        self.emb_norm = nn.LayerNorm(token_dim)
 
         orders = np.sum(vocab_u32 != _EMPTY_NGRAM_TOKEN, axis=1).astype(np.int64)
         self.register_buffer(
@@ -242,7 +247,7 @@ class TiedNgramEmbedder(nn.Module):
     def _order_rows(
         self, vocab_u32: NDArray[np.uint32], width: int, order: int
     ) -> NDArray[np.intp]:
-        if self.max_order < order or width < order:
+        if self.max_ngram_order < order or width < order:
             return np.empty(0, dtype=np.intp)
         mask = np.all(vocab_u32[:, :order] < self.vocab_size, axis=1)
         if width > order:
@@ -278,7 +283,7 @@ class TiedNgramEmbedder(nn.Module):
         bounds: list[tuple[int, int]] = []
         max_buckets: list[int] = []
         cursor = 0
-        for order in range(2, self.max_order + 1):
+        for order in range(2, self.max_ngram_order + 1):
             rows = self._order_rows(vocab_u32, width, order)
             if rows.size > 0:
                 raw_hashes = self._fnv1a_hash_order_np(vocab_u32, rows, order)
@@ -303,8 +308,8 @@ class TiedNgramEmbedder(nn.Module):
             np.concatenate(vidx_parts) if vidx_parts else np.empty(0, dtype=np.int32)
         )
         vocab_tokens = (
-            np.ascontiguousarray(vocab_u32[:, : self.max_order], dtype=np.int32)
-            if self.max_order >= 2 and ho_hashes.size > 0
+            np.ascontiguousarray(vocab_u32[:, : self.max_ngram_order], dtype=np.int32)
+            if self.max_ngram_order >= 2 and ho_hashes.size > 0
             else np.empty((0, 0), dtype=np.int32)
         )
         self.register_buffer("ho_hashes", torch.from_numpy(ho_hashes), persistent=False)
@@ -343,14 +348,14 @@ class TiedNgramEmbedder(nn.Module):
         in_vocab = mask & (token_ids >= 0) & (token_ids < self.vocab_size)
         safe_ids = token_ids.clamp(0, self.vocab_size - 1)
         vidxs = torch.full(
-            (self.max_order, bsz, seq_len),
+            (self.max_ngram_order, bsz, seq_len),
             -1,
             dtype=torch.int32,
             device=token_ids.device,
         )
         vidxs[0] = torch.where(in_vocab, self.unigram_vidx[safe_ids], -1)
 
-        if self.max_order < 2 or seq_len < 2 or self.ho_hashes.numel() == 0:
+        if self.max_ngram_order < 2 or seq_len < 2 or self.ho_hashes.numel() == 0:
             return vidxs
 
         safe_i32 = safe_ids.to(torch.int32)
@@ -358,7 +363,7 @@ class TiedNgramEmbedder(nn.Module):
         # Incremental 64-bit FNV-1a in two's-complement int64 matches Rust/NumPy uint64 bit-for-bit.
         h = (safe_i64 ^ _FNV_OFFSET_BASIS_I64) * _FNV_PRIME_I64
         valid = in_vocab
-        for order in range(2, self.max_order + 1):
+        for order in range(2, self.max_ngram_order + 1):
             if seq_len < order:
                 break
             win_len = seq_len - order + 1
@@ -418,7 +423,7 @@ class TiedNgramEmbedder(nn.Module):
         hit_pos = torch.nonzero(all_vidx >= 0, as_tuple=False).squeeze(-1)
 
         x_flat = torch.zeros(
-            (bt, self.tok_dim), device=token_ids.device, dtype=out_dtype
+            (bt, self.token_dim), device=token_ids.device, dtype=out_dtype
         )
         if hit_pos.numel() > 0:
             hit_vidx = all_vidx[hit_pos]
@@ -431,7 +436,9 @@ class TiedNgramEmbedder(nn.Module):
 
             # Compute order weights once via matmul (avoids 500k-way atomicAdd on [5] in bwd).
             ow_all = torch.matmul(
-                F.one_hot(sorted_order, num_classes=self.max_order).to(dtype=out_dtype),
+                F.one_hot(sorted_order, num_classes=self.max_ngram_order).to(
+                    dtype=out_dtype
+                ),
                 ow,
             )
             scale_all = self.idf_norm[sorted_vidx].to(dtype=out_dtype) * ow_all
@@ -486,16 +493,16 @@ class TiedNgramEmbedder(nn.Module):
             oov_ln.unsqueeze(0).expand(oov_pos.shape[0], -1),
         )
 
-        return x_flat.view(bsz, seq_len, self.tok_dim)
+        return x_flat.view(bsz, seq_len, self.token_dim)
 
 
-class WriteGatedMinGRUBranch(nn.Module):
-    """Bidirectional Coupled Scalar Write-Gated Signed MinGRU (`WG1`) with exact `x_mean` `DocQueryPool`."""
+class SequenceEncoder(nn.Module):
+    """Bidirectional gated linear-recurrence sequence encoder with tied n-gram embeddings and document-query pooling."""
 
     def __init__(
         self,
         *,
-        config: MinGRUConfig,
+        config: SequenceEncoderConfig,
         vocab_size: int,
         vocabulary_ngrams: NDArray[np.integer[Any]],
         idf_values: NDArray[np.float32],
@@ -505,31 +512,31 @@ class WriteGatedMinGRUBranch(nn.Module):
         super().__init__()
         self.config = config
         self.vocab_size = int(vocab_size)
-        self.tok_dim = int(config.tok_dim)
+        self.token_dim = int(config.token_dim)
         self.state_dim = int(config.state_dim)
         self.output_dim = 2 * self.state_dim
         self.max_tokens = config.max_tokens
 
         self.tied_embedder = TiedNgramEmbedder(
             vocab_size=vocab_size,
-            tok_dim=config.tok_dim,
+            token_dim=config.token_dim,
             vocabulary_ngrams=vocabulary_ngrams,
             idf_values=idf_values,
             tier_specs=tier_specs,
-            max_order=config.max_order,
-            seq_max_vocab=config.seq_max_vocab,
+            max_ngram_order=config.max_ngram_order,
+            max_vocab_size=config.max_vocab_size,
             init_seed=init_seed,
         )
 
-        self.proj_fwd = nn.Linear(self.tok_dim, 2 * self.state_dim, bias=True)
-        self.proj_bwd = nn.Linear(self.tok_dim, 2 * self.state_dim, bias=True)
-        self.write_gate_fwd = nn.Linear(self.tok_dim, 1, bias=True)
-        self.write_gate_bwd = nn.Linear(self.tok_dim, 1, bias=True)
-        self.q_doc_proj = nn.Linear(self.tok_dim, self.state_dim, bias=False)
+        self.proj_fwd = nn.Linear(self.token_dim, 2 * self.state_dim, bias=True)
+        self.proj_bwd = nn.Linear(self.token_dim, 2 * self.state_dim, bias=True)
+        self.write_gate_fwd = nn.Linear(self.token_dim, 1, bias=True)
+        self.write_gate_bwd = nn.Linear(self.token_dim, 1, bias=True)
+        self.q_doc_proj = nn.Linear(self.token_dim, self.state_dim, bias=False)
 
         self.seq_norm = nn.LayerNorm(self.output_dim)
         self.seq_scale = nn.Parameter(
-            torch.tensor(float(config.seq_scale_init), dtype=torch.float32)
+            torch.tensor(float(config.output_scale_init), dtype=torch.float32)
         )
 
         with torch.no_grad():
@@ -539,23 +546,28 @@ class WriteGatedMinGRUBranch(nn.Module):
             self.proj_bwd.bias[: self.state_dim].copy_(gate_bias)
             nn.init.zeros_(self.proj_bwd.bias[self.state_dim :])
 
-        self._folded_cpu_table: FoldedMinGRUTable | None = None
+        self.lookup_table: SequenceLookupTable | None = None
 
     @property
-    def max_order(self) -> int:
-        return self.tied_embedder.max_order
+    def max_ngram_order(self) -> int:
+        return self.tied_embedder.max_ngram_order
 
-    def invalidate_folded_cache(self) -> None:
-        self._folded_cpu_table = None
+    def clear_lookup_table(self) -> None:
+        """Clear any precomputed CPU inference lookup table."""
+        self.lookup_table = None
 
     def __getstate__(self) -> dict[str, Any]:
         state = super().__getstate__()
-        state["_folded_cpu_table"] = None
+        state["lookup_table"] = None
         return state
 
-    def train(self, mode: bool = True) -> WriteGatedMinGRUBranch:
-        if mode:
-            self.invalidate_folded_cache()
+    def train(self, mode: bool = True) -> SequenceEncoder:
+        if mode and self.lookup_table is not None:
+            raise RuntimeError(
+                "Cannot switch SequenceEncoder to training mode while lookup_table is populated. "
+                "Call clear_lookup_table() (or model.clear_sequence_lookup_table()) first, "
+                "or load with load_model(..., build_sequence_lookup_table=False)."
+            )
         return super().train(mode)
 
     def _load_from_state_dict(
@@ -568,7 +580,11 @@ class WriteGatedMinGRUBranch(nn.Module):
         unexpected_keys: list[str],
         error_msgs: list[str],
     ) -> None:
-        self.invalidate_folded_cache()
+        if self.lookup_table is not None:
+            raise RuntimeError(
+                "Cannot load weights into SequenceEncoder while lookup_table is populated. "
+                "Call clear_lookup_table() first."
+            )
         super()._load_from_state_dict(
             state_dict,
             prefix,
@@ -579,8 +595,8 @@ class WriteGatedMinGRUBranch(nn.Module):
             error_msgs,
         )
 
-    def seq_parameters(self) -> list[nn.Parameter]:
-        """Sequence backbone parameters (excludes fusion `seq_norm` / `seq_scale`)."""
+    def encoder_parameters(self) -> list[nn.Parameter]:
+        """Sequence encoder backbone parameters (excludes fusion `seq_norm` / `seq_scale`)."""
         params: list[nn.Parameter] = []
         params.extend(self.tied_embedder.parameters())
         params.extend(self.proj_fwd.parameters())
@@ -599,13 +615,13 @@ class WriteGatedMinGRUBranch(nn.Module):
         return self.seq_scale.to(dtype=normed.dtype) * F.normalize(normed, dim=-1)
 
     @torch.no_grad()
-    def fold_for_cpu(
+    def compute_lookup_table(
         self,
         embedding_bag: SparseTieredEmbeddingBag,
         *,
-        chunk_size: int = DEFAULT_FOLD_CHUNK_SIZE,
-    ) -> FoldedMinGRUTable:
-        """Algebraically fold tied tier embeddings, Pre-Sum LN, WG1 heads, and `q_doc_proj` into a `u8` table."""
+        chunk_size: int = DEFAULT_LOOKUP_TABLE_CHUNK_SIZE,
+    ) -> SequenceLookupTable:
+        """Precompute an asymmetric ``uint8`` CPU lookup table from tied tier embeddings and encoder projections."""
         te = self.tied_embedder
         d = self.state_dim
         row_width = 5 * d + 2
@@ -643,7 +659,7 @@ class WriteGatedMinGRUBranch(nn.Module):
 
         oov_ln = F.layer_norm(
             te.oov_emb.detach().to(device="cpu", dtype=torch.float32).unsqueeze(0),
-            (self.tok_dim,),
+            (self.token_dim,),
             ln_w,
             ln_b,
             eps=ln_eps,
@@ -656,7 +672,7 @@ class WriteGatedMinGRUBranch(nn.Module):
         )
         idf_norm = te.idf_norm.detach().to(device="cpu", dtype=torch.float32).numpy()
         row_scale_np = np.zeros(total_vocab, dtype=np.float32)
-        for order_idx in range(1, te.max_order + 1):
+        for order_idx in range(1, te.max_ngram_order + 1):
             row_scale_np[orders == order_idx] = order_w[order_idx - 1]
         row_scale_np *= idf_norm
         row_scale = torch.from_numpy(row_scale_np)
@@ -667,7 +683,7 @@ class WriteGatedMinGRUBranch(nn.Module):
         biases = np.empty(kept_rows, dtype=np.float32)
 
         # Reuse scratch buffers across chunks to avoid repeated >128KB mmap/munmap page faults.
-        v_buf = torch.empty((chunk_size, self.tok_dim), dtype=torch.float32)
+        v_buf = torch.empty((chunk_size, self.token_dim), dtype=torch.float32)
         folded_buf = torch.empty((chunk_size, row_width), dtype=torch.float32)
 
         is_bag_u8 = embedding_bag.is_quantized
@@ -705,7 +721,7 @@ class WriteGatedMinGRUBranch(nn.Module):
                     )
                 v = torch.mm(raw, proj_w_t, out=v_buf[:n_chunk])
                 v.mul_(row_scale[g0:g1].unsqueeze(1))
-                v_ln = F.layer_norm(v, (self.tok_dim,), ln_w, ln_b, eps=ln_eps)
+                v_ln = F.layer_norm(v, (self.token_dim,), ln_w, ln_b, eps=ln_eps)
                 folded = torch.mm(v_ln, w_all_t, out=folded_buf[:n_chunk])
                 dst0 = g0 - min_vidx
                 dst1 = g1 - min_vidx
@@ -714,7 +730,7 @@ class WriteGatedMinGRUBranch(nn.Module):
                 scales[dst0:dst1] = sc_chunk.numpy()
                 biases[dst0:dst1] = bi_chunk.numpy()
 
-        table = FoldedMinGRUTable(
+        return SequenceLookupTable(
             qtable=np.ascontiguousarray(qtable, dtype=np.uint8),
             scales=np.ascontiguousarray(scales, dtype=np.float32),
             biases=np.ascontiguousarray(biases, dtype=np.float32),
@@ -724,7 +740,16 @@ class WriteGatedMinGRUBranch(nn.Module):
                 te.unigram_vidx.detach().cpu().numpy(), dtype=np.int32
             ),
         )
-        self._folded_cpu_table = table
+
+    def build_lookup_table(
+        self,
+        embedding_bag: SparseTieredEmbeddingBag,
+        *,
+        chunk_size: int = DEFAULT_LOOKUP_TABLE_CHUNK_SIZE,
+    ) -> SequenceLookupTable:
+        """Compute and attach ``self.lookup_table`` for fast CPU eval inference."""
+        table = self.compute_lookup_table(embedding_bag, chunk_size=chunk_size)
+        self.lookup_table = table
         return table
 
     def forward_padded(
@@ -772,7 +797,7 @@ class WriteGatedMinGRUBranch(nn.Module):
             self.write_gate_bwd.bias,
         ]
         if pad_cols > 0:
-            w_parts.append(self.proj_fwd.weight.new_zeros((pad_cols, self.tok_dim)))
+            w_parts.append(self.proj_fwd.weight.new_zeros((pad_cols, self.token_dim)))
             b_parts.append(self.proj_fwd.bias.new_zeros((pad_cols,)))
         w_all = torch.cat(w_parts, dim=0)
         b_all = torch.cat(b_parts, dim=0)
@@ -785,7 +810,7 @@ class WriteGatedMinGRUBranch(nn.Module):
             dim=-1,
         ) / math.sqrt(d)
 
-        u_cat = triton_wg1_fused_scan_and_pool(proj_packed, None, q_doc, lengths, d)
+        u_cat = triton_sequence_scan_and_pool(proj_packed, None, q_doc, lengths, d)
         return self._normalize_output(u_cat)
 
     def forward_ragged(
@@ -795,21 +820,18 @@ class WriteGatedMinGRUBranch(nn.Module):
         embedding_bag: SparseTieredEmbeddingBag,
         *,
         native_featurizer: NativeFeaturizer | None = None,
-        use_folded_cpu: bool = True,
     ) -> torch.Tensor:
-        """Run WG1 from ragged CPU token arrays, using the live-folded Rust kernel on CPU eval."""
+        """Run sequence encoding from ragged CPU token arrays, using the Rust kernel when ``lookup_table`` is built."""
         device = embedding_bag.device
+        table = self.lookup_table
         if (
-            use_folded_cpu
+            table is not None
             and device.type == "cpu"
             and not self.training
             and not torch.is_grad_enabled()
-            and (native_featurizer is not None or self.max_order == 1)
+            and (native_featurizer is not None or self.max_ngram_order == 1)
         ):
-            table = self._folded_cpu_table
-            if table is None:
-                table = self.fold_for_cpu(embedding_bag)
-            u_np = mingru_wg1_cpu(
+            u_np = sequence_encoder_cpu(
                 native_featurizer,
                 np.ascontiguousarray(flat_tokens, dtype=np.uint32),
                 np.ascontiguousarray(doc_offsets, dtype=np.int64),
@@ -820,7 +842,7 @@ class WriteGatedMinGRUBranch(nn.Module):
                 table.proj_bias,
                 table.oov_row,
                 self.state_dim,
-                self.max_order,
+                self.max_ngram_order,
                 self.max_tokens,
                 0,
                 self.tied_embedder.total_vocab,

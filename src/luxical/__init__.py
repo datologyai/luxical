@@ -15,7 +15,7 @@ from .checkpoints import (
 )
 from .lexical_features import LexicalFeatureExtractor
 from .model import LuxicalEmbeddingModel
-from .seq_branch import MinGRUConfig, WriteGatedMinGRUBranch
+from .sequence import SequenceEncoder, SequenceEncoderConfig, SequenceLookupTable
 from .sparse_to_dense import (
     EmbeddingTierSpec,
     QuantizedSparseTieredEmbeddingBag,
@@ -43,8 +43,10 @@ __all__ = [
     "EmbeddingTierSpec",
     "LexicalFeatureExtractor",
     "LuxicalEmbeddingModel",
-    "MinGRUConfig",
     "QuantizedSparseTieredEmbeddingBag",
+    "SequenceEncoder",
+    "SequenceEncoderConfig",
+    "SequenceLookupTable",
     "ShardedCsrBatch",
     "SparseTieredEmbeddingBag",
     "SparseToDenseNetwork",
@@ -53,7 +55,6 @@ __all__ = [
     "TierCsrBatch",
     "TieredEmbeddingBag",
     "VocabularySelectionConfig",
-    "WriteGatedMinGRUBranch",
     "load_arrow_tokenizer_from_file",
     "load_arrow_tokenizer_from_pretrained",
     "build_model_from_ngram_summary",

@@ -1,6 +1,6 @@
-//! Streaming CPU kernel for the Write-Gated Signed MinGRU (`WG1`) sequence branch.
+//! Streaming CPU kernel for Luxical's bidirectional sequence encoder.
 //!
-//! # Folded Row Layout & Memory Design
+//! # Lookup-Table Row Layout & Memory Design
 //! Each vocabulary row in `qtable` packs `5 * D + 2` asymmetrically quantized `uint8` values:
 //! `[a_fwd(D), b_fwd(D), r_fwd(1), a_bwd(D), b_bwd(D), r_bwd(1), q_doc(D)]`.
 //! Co-locating `r_dir` right after `[a_dir, b_dir]` keeps each directional pass contiguous
@@ -9,8 +9,8 @@
 //!
 //! # Execution Strategy
 //! - **Streaming two-pass scan**: builds the document mean query `q_doc` while resolving token
-//!   n-gram matches once per document, then runs forward and backward MinGRU scans with online
-//!   log-sum-exp `DocQueryPool` accumulation using pre-allocated per-worker scratch buffers.
+//!   n-gram matches once per document, then runs forward and backward scans with online
+//!   log-sum-exp document-query pooling using pre-allocated per-worker scratch buffers.
 //! - **Platform SIMD**: `u8 -> f32` dequantize-FMA uses shared AVX2+FMA / NEON widening
 //!   primitives from `crate::simd`; pure `f32` recurrence and pooling math uses portable,
 //!   safe `pulp::Simd` (which compiles directly to native AVX2+FMA / NEON vectors).
@@ -117,11 +117,11 @@ fn run_on_pool<R: Send, F: FnOnce() -> R + Send>(num_threads: usize, f: F) -> Re
     Ok(pool.install(f))
 }
 
-/// Fused WG1 recurrence + DocQueryPool score dot-product step.
+/// Fused recurrence + document-query pooling score dot-product step.
 /// Rewrites `(1 - r) * h + r * (a * h + b)` as `(r * a + (1 - r)) * h + (r * b)` so `a_eff`
 /// and `r * b` execute in parallel across native SIMD FMA pipelines via `pulp::Simd`.
 #[inline(always)]
-fn wg1_recurrence_step_simd<S: Simd>(
+fn sequence_recurrence_step_simd<S: Simd>(
     simd: S,
     row_a: &[f32],
     row_b: &[f32],
@@ -440,7 +440,7 @@ impl WithSimd for DocKernel<'_> {
                 }
 
                 let r = fast_sigmoid_f32(r_logit);
-                let score = wg1_recurrence_step_simd(
+                let score = sequence_recurrence_step_simd(
                     simd,
                     &row_dir[..d],
                     &row_dir[d..2 * d],
@@ -481,8 +481,8 @@ impl WithSimd for DocKernel<'_> {
     }
 }
 
-/// Zero-allocation L1-streaming CPU kernel for Write-Gated Signed MinGRU (`WG1`)
-/// with exact `x_mean` `DocQueryPool` over a folded asymmetric per-row `uint8` table.
+/// Zero-allocation L1-streaming CPU kernel for the bidirectional sequence encoder
+/// with document-query pooling over a precomputed asymmetric per-row `uint8` lookup table.
 ///
 /// Table row layout (`row_width = 5 * D + 2`):
 /// - `[0 .. D]`: `a_fwd_raw`
@@ -493,7 +493,7 @@ impl WithSimd for DocKernel<'_> {
 /// - `[4D + 1]`: `r_bwd_logit`
 /// - `[4D + 2 .. 5D + 2]`: `q_doc` projection (`W_q @ emb_norm(v)`)
 #[allow(clippy::too_many_arguments)]
-pub fn mingru_wg1_ragged(
+pub fn sequence_encoder_ragged(
     vocab: Option<&VocabTable>,
     max_ngram_length: usize,
     total_vocab: usize,
@@ -690,7 +690,7 @@ mod tests {
     }
 
     #[test]
-    fn test_mingru_wg1_matches_fp32_reference_with_oov_and_cap() {
+    fn test_sequence_encoder_matches_fp32_reference_with_oov_and_cap() {
         let d = 12usize;
         let row_width = 5 * d + 2;
         let scan_elems = 4 * d + 2;
@@ -729,7 +729,7 @@ mod tests {
         let flat_tokens = vec![1u32, 2, 99, 1, 2, 1, 2];
         let doc_offsets = vec![0i64, 3, 3, 7];
 
-        let out = mingru_wg1_ragged(
+        let out = sequence_encoder_ragged(
             Some(&vt),
             max_len,
             vocab_ngrams.len(),
@@ -807,8 +807,8 @@ mod tests {
     }
 
     #[test]
-    fn test_mingru_wg1_validation_errors() {
-        assert!(mingru_wg1_ragged(
+    fn test_sequence_encoder_validation_errors() {
+        assert!(sequence_encoder_ragged(
             None,
             1,
             0,
@@ -827,7 +827,7 @@ mod tests {
         )
         .is_err());
 
-        assert!(mingru_wg1_ragged(
+        assert!(sequence_encoder_ragged(
             None,
             1,
             1,
@@ -846,7 +846,7 @@ mod tests {
         )
         .is_err());
 
-        assert!(mingru_wg1_ragged(
+        assert!(sequence_encoder_ragged(
             None,
             1,
             1,

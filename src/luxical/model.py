@@ -14,6 +14,7 @@ from luxical.lexical_features import (
     LexicalFeatureExtractor,
     flatten_tokenized_documents,
 )
+from luxical.sequence import SequenceEncoder, SequenceLookupTable
 from luxical.sparse_to_dense import (
     ShardedCsrBatch,
     SparseToDenseNetwork,
@@ -71,8 +72,25 @@ class LuxicalEmbeddingModel:
         return self.lexical_feature_extractor.vocab_size
 
     @property
-    def has_seq_branch(self) -> bool:
-        return self.dense_projector.seq_branch is not None
+    def sequence_encoder(self) -> SequenceEncoder | None:
+        return self.dense_projector.sequence_encoder
+
+    @property
+    def has_sequence_encoder(self) -> bool:
+        return self.sequence_encoder is not None
+
+    def build_sequence_lookup_table(self) -> SequenceLookupTable | None:
+        """Build and attach the CPU inference lookup table on ``self.sequence_encoder`` (no-op if None)."""
+        if self.sequence_encoder is None:
+            return None
+        return self.sequence_encoder.build_lookup_table(
+            self.dense_projector.embedding_bag
+        )
+
+    def clear_sequence_lookup_table(self) -> None:
+        """Clear any precomputed CPU inference lookup table on ``self.sequence_encoder``."""
+        if self.sequence_encoder is not None:
+            self.sequence_encoder.clear_lookup_table()
 
     @property
     def device(self) -> torch.device:
@@ -173,7 +191,7 @@ class LuxicalEmbeddingModel:
             texts,
             self._tier_spec_tuples(),
             add_special_tokens=False,
-            return_tokens=self.has_seq_branch,
+            return_tokens=self.has_sequence_encoder,
         )
         return sharded_csr_batch_from_native(
             (flat_idx, flat_val, flat_off, tier_nnz_starts, tier_offset_starts),
@@ -202,8 +220,8 @@ class LuxicalEmbeddingModel:
             self.dense_projector.embedding_tiers,
             batch_size=len(doc_offsets) - 1,
             vocab_size=self.vocab_size,
-            flat_tokens=flat_tokens if self.has_seq_branch else None,
-            doc_offsets=doc_offsets if self.has_seq_branch else None,
+            flat_tokens=flat_tokens if self.has_sequence_encoder else None,
+            doc_offsets=doc_offsets if self.has_sequence_encoder else None,
         )
 
     def project_sparse_to_dense(

@@ -1,7 +1,7 @@
-"""Lazy Triton CUDA kernels for fused bidirectional WG1 scan and scaled LayerNorm (with PyTorch fallbacks).
+"""Lazy Triton CUDA kernels for fused bidirectional sequence scan and scaled LayerNorm (with PyTorch fallbacks).
 
 Architecture:
-- `_wg1_fused_pool_{fwd,bwd}_kernel`: fuses both directions (grid `(B, 2)`), write-gate
+- `_sequence_fused_pool_{fwd,bwd}_kernel`: fuses both directions (grid `(B, 2)`), write-gate
   `r = sigmoid(r_logit)`, `a = tanh(a_raw)`, and online log-sum-exp `DocQueryPool` into a
   single pass over `[B, L, 4*D]` so `h` never round-trips through HBM during inference (`SAVE_H=False`).
   Each CTA holds the full `state_dim` state vector in a single `BLOCK_D` tile (`<= 512`) so the
@@ -17,7 +17,7 @@ from typing import Any
 
 import torch
 
-# Max state_dim supported by the single-CTA fused WG1 Triton kernel; wider state_dims
+# Max state_dim supported by the single-CTA fused sequence Triton kernel; wider state_dims
 # exceed comfortable per-CTA register budgets and fall back to sequential PyTorch.
 MAX_FUSED_TRITON_STATE_DIM = 512
 
@@ -43,7 +43,7 @@ def _get_triton_kernels() -> tuple[Any, ...] | None:
     globals()["tl"] = tl
 
     @triton.jit
-    def _wg1_fused_pool_fwd_kernel(
+    def _sequence_fused_pool_fwd_kernel(
         ab_ptr,
         r_ptr,
         q_ptr,
@@ -167,7 +167,7 @@ def _get_triton_kernels() -> tuple[Any, ...] | None:
             tl.store(lse_ptr + dir_i64 * tl.num_programs(0) + pid_b, lse_val)
 
     @triton.jit
-    def _wg1_fused_pool_bwd_kernel(
+    def _sequence_fused_pool_bwd_kernel(
         ab_ptr,
         r_ptr,
         q_ptr,
@@ -403,8 +403,8 @@ def _get_triton_kernels() -> tuple[Any, ...] | None:
         tl.atomic_add(db_ptr + d_offs, db_acc, mask=d_mask)
 
     _TRITON_KERNELS = (
-        _wg1_fused_pool_fwd_kernel,
-        _wg1_fused_pool_bwd_kernel,
+        _sequence_fused_pool_fwd_kernel,
+        _sequence_fused_pool_bwd_kernel,
         _scaled_ln_fwd_kernel,
         _scaled_ln_bwd_kernel,
     )
@@ -426,7 +426,7 @@ def _select_block_d(d_model: int) -> tuple[int, int]:
     return MAX_FUSED_TRITON_STATE_DIM, 4
 
 
-def pytorch_signed_mingru_scan(
+def pytorch_signed_linear_scan(
     a: torch.Tensor, b: torch.Tensor, *, reverse: bool = False
 ) -> torch.Tensor:
     """Exact sequential FP32 recurrence h_t = a_t * h_{t-1} + b_t for CPU/MPS/parity tests."""
@@ -444,7 +444,7 @@ def pytorch_signed_mingru_scan(
     return torch.stack(steps, dim=1)
 
 
-class _TritonWG1FusedScanAndPoolFn(torch.autograd.Function):
+class _TritonSequenceScanAndPoolFn(torch.autograd.Function):
     @staticmethod
     def forward(
         ctx: Any,
@@ -602,21 +602,21 @@ class _TritonWG1FusedScanAndPoolFn(torch.autograd.Function):
         )
 
 
-def triton_wg1_fused_scan_and_pool(
+def triton_sequence_scan_and_pool(
     proj_ab: torch.Tensor,
     r_logits: torch.Tensor | None,
     q_doc: torch.Tensor,
     lengths: torch.Tensor,
     d_model: int,
 ) -> torch.Tensor:
-    """Fused bidirectional WG1 scan + DocQueryPool -> `[B, 2*D]`.
+    """Fused bidirectional sequence scan + document-query pooling -> `[B, 2*D]`.
 
     If `r_logits` is `None`, `proj_ab` is treated as a packed `[B, L, >= 4*D + 2]`
     tensor containing `[a_fwd, b_fwd, a_bwd, b_bwd, r_fwd, r_bwd, (optional pad)]`.
 
     The fused CUDA Triton kernel keeps the full `d_model` state in a single CTA
     (`d_model <= MAX_FUSED_TRITON_STATE_DIM = 512`); wider `d_model` falls back to
-    sequential PyTorch (`pytorch_signed_mingru_scan`) and is substantially slower on GPU.
+    sequential PyTorch (`pytorch_signed_linear_scan`) and is substantially slower on GPU.
     """
     if (
         proj_ab.is_cuda
@@ -628,7 +628,7 @@ def triton_wg1_fused_scan_and_pool(
             or (r_logits is not None and r_logits.requires_grad)
             or q_doc.requires_grad
         )
-        u_both = _TritonWG1FusedScanAndPoolFn.apply(
+        u_both = _TritonSequenceScanAndPoolFn.apply(
             proj_ab, r_logits, q_doc, lengths, d_model, save_h
         )
         assert isinstance(u_both, torch.Tensor)
@@ -651,12 +651,12 @@ def triton_wg1_fused_scan_and_pool(
     r_f = torch.sigmoid(r_eff[..., 0:1].float())
     r_b = torch.sigmoid(r_eff[..., 1:2].float())
     zeros_d = torch.zeros_like(a_fwd)
-    h_f = pytorch_signed_mingru_scan(
+    h_f = pytorch_signed_linear_scan(
         torch.where(m_f, (1.0 - r_f) + r_f * a_fwd, zeros_d),
         torch.where(m_f, r_f * b_fwd, zeros_d),
         reverse=False,
     )
-    h_b = pytorch_signed_mingru_scan(
+    h_b = pytorch_signed_linear_scan(
         torch.where(m_f, (1.0 - r_b) + r_b * a_bwd, zeros_d),
         torch.where(m_f, r_b * b_bwd, zeros_d),
         reverse=True,

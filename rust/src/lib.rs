@@ -1,6 +1,6 @@
 mod kernels;
-mod mingru;
 mod quantized;
+mod sequence;
 mod simd;
 mod summaries;
 mod tiers;
@@ -612,7 +612,7 @@ fn embedding_bag_u8_cpu<'py>(
         .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))
 }
 
-/// Streaming CPU kernel for Write-Gated Signed MinGRU (`WG1`) with exact `x_mean` `DocQueryPool`.
+/// Streaming CPU kernel for the bidirectional sequence encoder with document-query pooling.
 #[pyfunction]
 #[pyo3(signature = (
     featurizer,
@@ -625,13 +625,13 @@ fn embedding_bag_u8_cpu<'py>(
     proj_bias,
     oov_row,
     state_dim,
-    max_order = 0,
+    max_ngram_order = 0,
     max_tokens = None,
     num_threads = 0,
     total_vocab = None,
 ))]
 #[allow(clippy::too_many_arguments)]
-fn mingru_wg1_cpu<'py>(
+fn sequence_encoder_cpu<'py>(
     py: Python<'py>,
     featurizer: Option<PyRef<'_, NativeFeaturizer>>,
     flat_tokens: PyReadonlyArray1<'_, u32>,
@@ -643,7 +643,7 @@ fn mingru_wg1_cpu<'py>(
     proj_bias: PyReadonlyArray1<'_, f32>,
     oov_row: PyReadonlyArray1<'_, f32>,
     state_dim: usize,
-    max_order: usize,
+    max_ngram_order: usize,
     max_tokens: Option<usize>,
     num_threads: usize,
     total_vocab: Option<usize>,
@@ -696,7 +696,7 @@ fn mingru_wg1_cpu<'py>(
     };
     let out = py
         .allow_threads(|| {
-            mingru::mingru_wg1_ragged(
+            sequence::sequence_encoder_ragged(
                 vocab_ref,
                 max_ng,
                 resolved_total_vocab,
@@ -709,7 +709,7 @@ fn mingru_wg1_cpu<'py>(
                 pb_s,
                 oov_s,
                 state_dim,
-                max_order,
+                max_ngram_order,
                 max_tokens,
                 num_threads,
             )
@@ -731,7 +731,7 @@ fn _native(_py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(merge_ngram_summaries, m)?)?;
     m.add_function(wrap_pyfunction!(uniform_scalar_quantize_u8, m)?)?;
     m.add_function(wrap_pyfunction!(embedding_bag_u8_cpu, m)?)?;
-    m.add_function(wrap_pyfunction!(mingru_wg1_cpu, m)?)?;
+    m.add_function(wrap_pyfunction!(sequence_encoder_cpu, m)?)?;
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     Ok(())
 }

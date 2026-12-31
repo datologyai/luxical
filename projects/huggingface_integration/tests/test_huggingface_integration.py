@@ -167,10 +167,10 @@ def test_huggingface_wrapper_device_and_dtype_without_registered_params(
     )
 
 
-def test_huggingface_wrapper_supports_wg1_seq_hybrid_v5_checkpoint(
+def test_huggingface_wrapper_supports_sequence_encoder_hybrid_v5_checkpoint(
     tmp_path: Path,
 ) -> None:
-    from luxical import MinGRUConfig
+    from luxical import SequenceEncoderConfig
 
     ngrams = np.array(
         [
@@ -199,9 +199,12 @@ def test_huggingface_wrapper_supports_wg1_seq_hybrid_v5_checkpoint(
         embedding_tiers=tiers,
         mlp_dims=(16, 6),
         dense_layer_init_seed=19,
-        seq_config=MinGRUConfig(tok_dim=8, state_dim=8, max_order=3, max_tokens=32),
+        sequence_encoder_config=SequenceEncoderConfig(
+            token_dim=8, state_dim=8, max_ngram_order=3, max_tokens=32
+        ),
     )
     model.eval()
+    model.build_sequence_lookup_table()
     export_dir = export_to_huggingface(model, tmp_path / "hybrid_hf")
     wrapped = AutoModel.from_pretrained(export_dir, trust_remote_code=True)
     texts = ["luxical sparse runtime", "runtime sparse luxical", ""]
@@ -211,4 +214,5 @@ def test_huggingface_wrapper_supports_wg1_seq_hybrid_v5_checkpoint(
         actual, model.batch_embed_texts(texts), rtol=1e-5, atol=1e-6
     )
     reloaded = load_from_huggingface(export_dir)
-    assert reloaded.has_seq_branch
+    assert reloaded.has_sequence_encoder
+    assert reloaded.sequence_encoder is not None
