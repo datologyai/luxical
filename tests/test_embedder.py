@@ -476,7 +476,7 @@ def test_quantized_u8_model_v5_checkpoint_roundtrip_and_v4_compat(tmp_path) -> N
     assert "embedder.ngram_keys" not in f32_v5_state
     assert "embedder.ngram_vals" not in f32_v5_state
 
-    q_model = f32_model.quantize_embedding_bag()
+    q_model = f32_model.with_quantized_embedding_bag()
     assert q_model.dense_projector.is_embedding_bag_quantized
     q_state = model_to_tensor_state_dict(q_model)
     assert int(q_state["embedder.version"].item()) == CURRENT_MODEL_FORMAT_VERSION
@@ -492,8 +492,8 @@ def test_quantized_u8_model_v5_checkpoint_roundtrip_and_v4_compat(tmp_path) -> N
     cosines = np.sum(f32_emb * q_emb, axis=1)
     assert float(cosines.min()) > 0.999
 
-    # Model-level dequantize_embedding_bag() returns a trainable float32 model.
-    deq_model = q_model.dequantize_embedding_bag()
+    # Model-level with_dequantized_embedding_bag() returns a trainable float32 model.
+    deq_model = q_model.with_dequantized_embedding_bag()
     assert not deq_model.dense_projector.is_embedding_bag_quantized
     deq_model.train(True)
     np.testing.assert_allclose(

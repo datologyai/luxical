@@ -375,7 +375,7 @@ def test_quantized_u8_embedding_bag_matches_f32_multi_tier_and_dequantize() -> N
         tier_layers=[t0.clone(), t1.clone()],
         dense_layers=[d1.clone(), d2.clone()],
     )
-    u8_net = f32_net.quantize_embedding_bag()
+    u8_net = f32_net.with_quantized_embedding_bag()
     assert u8_net.is_embedding_bag_quantized
     assert not u8_net.training
 
@@ -387,7 +387,7 @@ def test_quantized_u8_embedding_bag_matches_f32_multi_tier_and_dequantize() -> N
     assert float(cosines.detach().min()) > 0.9995
 
     # Verify Rust CPU kernel matches standard F.embedding_bag on dequantized weights.
-    deq_net = u8_net.dequantize_embedding_bag()
+    deq_net = u8_net.with_dequantized_embedding_bag()
     assert not deq_net.is_embedding_bag_quantized
     torch.testing.assert_close(
         u8_net.embedding_bag(batch),

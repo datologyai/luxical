@@ -714,22 +714,19 @@ class SparseToDenseNetwork(nn.Module):
         nn.Module.__init__(clone)
         clone._legacy_embedding_relu = self._legacy_embedding_relu
         clone.embedding_bag = embedding_bag
-        clone.dense_layers = nn.ParameterList(
-            nn.Parameter(layer.detach().contiguous().clone())
-            for layer in self.dense_layers
-        )
+        clone.dense_layers = self.dense_layers
         if embedding_bag.is_quantized:
             clone.eval()
         return clone
 
-    def quantize_embedding_bag(self) -> SparseToDenseNetwork:
-        """Return an inference-only copy with an asymmetric ``uint8`` embedding bag."""
+    def with_quantized_embedding_bag(self) -> SparseToDenseNetwork:
+        """Return a shallow copy with an inference-only asymmetric ``uint8`` embedding bag."""
         return self._with_embedding_bag(self.embedding_bag.quantize_uint8())
 
-    def dequantize_embedding_bag(
+    def with_dequantized_embedding_bag(
         self, dtype: torch.dtype = torch.float32
     ) -> SparseToDenseNetwork:
-        """Return a floating-point copy with a dequantized embedding bag."""
+        """Return a shallow copy with a dequantized floating-point embedding bag."""
         return self._with_embedding_bag(self.embedding_bag.dequantize(dtype))
 
     @property

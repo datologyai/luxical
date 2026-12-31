@@ -90,23 +90,33 @@ class LuxicalEmbeddingModel:
         self.dense_projector.train(mode)
         return self
 
-    def quantize_embedding_bag(self) -> LuxicalEmbeddingModel:
-        """Return an inference-only copy with an asymmetric ``uint8`` embedding bag."""
+    def with_quantized_embedding_bag(self) -> LuxicalEmbeddingModel:
+        """Return a shallow copy with an inference-only asymmetric ``uint8`` embedding bag.
+
+        Unchanged components (tokenizer, lexical extractor, dense MLP weights, thermal layout)
+        are shared with ``self``.
+        """
         return LuxicalEmbeddingModel(
             tokenizer=self.tokenizer,
             lexical_feature_extractor=self.lexical_feature_extractor,
-            dense_projector=self.dense_projector.quantize_embedding_bag(),
+            dense_projector=self.dense_projector.with_quantized_embedding_bag(),
             thermal_layout=self.thermal_layout,
         )
 
-    def dequantize_embedding_bag(
+    def with_dequantized_embedding_bag(
         self, dtype: torch.dtype = torch.float32
     ) -> LuxicalEmbeddingModel:
-        """Return a floating-point copy with a dequantized embedding bag."""
+        """Return a shallow copy with a dequantized floating-point embedding bag.
+
+        Unchanged components (tokenizer, lexical extractor, dense MLP weights, thermal layout)
+        are shared with ``self``.
+        """
         return LuxicalEmbeddingModel(
             tokenizer=self.tokenizer,
             lexical_feature_extractor=self.lexical_feature_extractor,
-            dense_projector=self.dense_projector.dequantize_embedding_bag(dtype=dtype),
+            dense_projector=self.dense_projector.with_dequantized_embedding_bag(
+                dtype=dtype
+            ),
             thermal_layout=self.thermal_layout,
         )
 
