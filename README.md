@@ -258,20 +258,19 @@ from luxical import (
 )
 
 tiers = octave_embedding_tiers(
-    2_000_000,
-    head_vocab_size=256_000,
-    head_dim=192,
-    head_shards=6,
-    step_dim=32,
-    min_dim=64,
-    target_octave_output_dim=384,
+    3_000_000,
+    head_vocab_size=32_000,
+    head_dim=480,
+    dim_decay=0.82,
+    dim_multiple=16,
+    min_dim=96,
 )
 model = build_model_from_ngram_summary(
     ngram_summary=summary,
     tokenizer=tokenizer,
-    vocab_selection_config=VocabularySelectionConfig(max_vocab_size=2_000_000),
+    vocab_selection_config=VocabularySelectionConfig(max_vocab_size=3_000_000),
     embedding_tiers=tiers,
-    mlp_dims=(2048, 2048, 512),
+    mlp_dims=(2048, 2048, 256),
 )
 ```
 

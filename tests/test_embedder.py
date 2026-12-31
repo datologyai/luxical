@@ -339,6 +339,16 @@ def test_tiered_model_v5_roundtrip_init_and_vocab_fitting(tmp_path) -> None:
             atol=1e-6,
         )
 
+    assert octave_embedding_tiers(3_000_000) == (
+        EmbeddingTierSpec(32_000, 480, 1),
+        EmbeddingTierSpec(32_000, 400, 1),
+        EmbeddingTierSpec(64_000, 320, 1),
+        EmbeddingTierSpec(128_000, 272, 1),
+        EmbeddingTierSpec(256_000, 224, 1),
+        EmbeddingTierSpec(512_000, 176, 1),
+        EmbeddingTierSpec(1_024_000, 144, 1),
+        EmbeddingTierSpec(952_000, 112, 1),
+    )
     assert octave_embedding_tiers(
         2_000_000,
         head_vocab_size=256_000,
