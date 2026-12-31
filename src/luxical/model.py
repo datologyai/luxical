@@ -71,6 +71,10 @@ class LuxicalEmbeddingModel:
         return self.lexical_feature_extractor.vocab_size
 
     @property
+    def has_seq_branch(self) -> bool:
+        return self.dense_projector.seq_branch is not None
+
+    @property
     def device(self) -> torch.device:
         return self.dense_projector.device
 
@@ -156,19 +160,28 @@ class LuxicalEmbeddingModel:
         PyArrow arrays handle null entries cleanly; Python sequences must contain
         non-null ``str`` values.
         """
-        native_out = (
-            self.lexical_feature_extractor.native_featurizer.texts_to_sharded_csr(
-                self.tokenizer,
-                texts,
-                self._tier_spec_tuples(),
-                add_special_tokens=False,
-            )
+        (
+            flat_idx,
+            flat_val,
+            flat_off,
+            tier_nnz_starts,
+            tier_offset_starts,
+            flat_tokens,
+            doc_offsets,
+        ) = self.lexical_feature_extractor.native_featurizer.texts_to_sharded_csr(
+            self.tokenizer,
+            texts,
+            self._tier_spec_tuples(),
+            add_special_tokens=False,
+            return_tokens=self.has_seq_branch,
         )
         return sharded_csr_batch_from_native(
-            native_out,
+            (flat_idx, flat_val, flat_off, tier_nnz_starts, tier_offset_starts),
             self.dense_projector.embedding_tiers,
             batch_size=len(texts),
             vocab_size=self.vocab_size,
+            flat_tokens=flat_tokens,
+            doc_offsets=doc_offsets,
         )
 
     def featurize_tokens_to_sharded_csr(
@@ -189,13 +202,18 @@ class LuxicalEmbeddingModel:
             self.dense_projector.embedding_tiers,
             batch_size=len(doc_offsets) - 1,
             vocab_size=self.vocab_size,
+            flat_tokens=flat_tokens if self.has_seq_branch else None,
+            doc_offsets=doc_offsets if self.has_seq_branch else None,
         )
 
     def project_sparse_to_dense(
         self,
         sharded_features: ShardedCsrBatch,
     ) -> Tensor:
-        embeddings = self.dense_projector.forward(sharded_features)
+        embeddings = self.dense_projector.forward(
+            sharded_features,
+            native_featurizer=self.lexical_feature_extractor.native_featurizer,
+        )
         if self.thermal_layout is not None:
             return combine_thermal_bands(embeddings, self.thermal_layout.num_bands)
         return embeddings

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -17,6 +17,7 @@ from luxical.lexical_features import LexicalFeatureExtractor
 from luxical.misc_utils import open_binary_path, open_text_path
 from luxical.model import LuxicalEmbeddingModel
 from luxical.quantization import dequantize_rows_asymmetric_u8
+from luxical.seq_branch import MinGRUConfig, WriteGatedMinGRUBranch
 from luxical.sparse_to_dense import (
     EmbeddingTierSpec,
     QuantizedSparseTieredEmbeddingBag,
@@ -28,7 +29,7 @@ from luxical.tokenization import ArrowTokenizer
 # Checkpoint format versions:
 #   1: Legacy format (Luxical 1.x .npz and early safetensors: single-shard bag + post-embedding ReLU)
 #   4: Luxical 2.0 canonical safetensors (frequency-tiered modulo-sharded bags + mlp_layer_* + optional thermal)
-#   5: Luxical 3.0+ safetensors (omits redundant ngram_keys/ngram_vals; optional asymmetric uint8 embedding tiers)
+#   5: Luxical 3.0+ safetensors (omits redundant ngram_keys/ngram_vals; optional uint8 tiers + optional sequence encoder)
 CURRENT_MODEL_FORMAT_VERSION = 5
 SUPPORTED_MODEL_FORMAT_VERSIONS = (1, 4, CURRENT_MODEL_FORMAT_VERSION)
 DEFAULT_CHECKPOINT_FILENAME = "model.safetensors"
@@ -41,6 +42,8 @@ EMBEDDING_TIER_SCALE_PREFIX = "embedding_tier_scale"
 EMBEDDING_TIER_BIAS_PREFIX = "embedding_tier_bias"
 NUM_MLP_LAYERS_KEY = "num_mlp_layers"
 MLP_LAYER_PREFIX = "mlp_layer"
+SEQ_CONFIG_KEY = "seq_config"
+SEQ_TIER_PROJ_PREFIX = "seq_tier_proj"
 
 
 @dataclass(frozen=True)
@@ -118,6 +121,7 @@ def _build_legacy_v1_model(
         _legacy_embedding_relu=True,
         embedding_bag_dtype=embedding_bag_dtype,
     )
+    dense.eval()
     return LuxicalEmbeddingModel(
         tokenizer=tokenizer,
         lexical_feature_extractor=LexicalFeatureExtractor(
@@ -197,10 +201,129 @@ def model_to_tensor_state_dict(
     for index, layer in enumerate(mlp_layers):
         put(f"{MLP_LAYER_PREFIX}_{index}", _cpu_copy(layer, torch.float32))
 
+    if projector.seq_branch is not None:
+        _put_seq_branch_state(put, projector.seq_branch)
+
     if model.thermal_layout is not None:
         temps = torch.tensor(model.thermal_layout.temperatures, dtype=torch.float64)
         put(THERMAL_TEMPERATURES_KEY, temps)
     return state_dict
+
+
+def _put_seq_branch_state(
+    put: Callable[[str, torch.Tensor], None],
+    seq_branch: WriteGatedMinGRUBranch,
+) -> None:
+    te = seq_branch.tied_embedder
+    cfg = seq_branch.config
+    put(
+        SEQ_CONFIG_KEY,
+        torch.tensor(
+            [
+                cfg.tok_dim,
+                cfg.state_dim,
+                te.max_order,
+                0 if cfg.max_tokens is None else cfg.max_tokens,
+                cfg.seq_max_vocab,
+                seq_branch.vocab_size,
+            ],
+            dtype=torch.int64,
+        ),
+    )
+    for t, proj in enumerate(te.tier_projs):
+        assert isinstance(proj, torch.nn.Linear)
+        put(f"{SEQ_TIER_PROJ_PREFIX}_{t}", _cpu_copy(proj.weight, torch.float32))
+    put("seq_order_weights", _cpu_copy(te.order_weights, torch.float32))
+    put("seq_oov_emb", _cpu_copy(te.oov_emb, torch.float32))
+    put("seq_emb_norm_weight", _cpu_copy(te.emb_norm.weight, torch.float32))
+    put("seq_emb_norm_bias", _cpu_copy(te.emb_norm.bias, torch.float32))
+    put("seq_proj_fwd_weight", _cpu_copy(seq_branch.proj_fwd.weight, torch.float32))
+    put("seq_proj_fwd_bias", _cpu_copy(seq_branch.proj_fwd.bias, torch.float32))
+    put("seq_proj_bwd_weight", _cpu_copy(seq_branch.proj_bwd.weight, torch.float32))
+    put("seq_proj_bwd_bias", _cpu_copy(seq_branch.proj_bwd.bias, torch.float32))
+    put(
+        "seq_write_gate_fwd_weight",
+        _cpu_copy(seq_branch.write_gate_fwd.weight, torch.float32),
+    )
+    put(
+        "seq_write_gate_fwd_bias",
+        _cpu_copy(seq_branch.write_gate_fwd.bias, torch.float32),
+    )
+    put(
+        "seq_write_gate_bwd_weight",
+        _cpu_copy(seq_branch.write_gate_bwd.weight, torch.float32),
+    )
+    put(
+        "seq_write_gate_bwd_bias",
+        _cpu_copy(seq_branch.write_gate_bwd.bias, torch.float32),
+    )
+    put("seq_q_doc_proj_weight", _cpu_copy(seq_branch.q_doc_proj.weight, torch.float32))
+    put("seq_norm_weight", _cpu_copy(seq_branch.seq_norm.weight, torch.float32))
+    put("seq_norm_bias", _cpu_copy(seq_branch.seq_norm.bias, torch.float32))
+    put("seq_scale", _cpu_copy(seq_branch.seq_scale, torch.float32))
+
+
+def _load_seq_branch_state(
+    state_dict: Mapping[str, torch.Tensor],
+    *,
+    vocabulary_ngrams: NDArray[np.uint32],
+    idf_values: NDArray[np.float32],
+    tier_specs: Sequence[EmbeddingTierSpec],
+) -> WriteGatedMinGRUBranch:
+    cfg_tensor = _cpu_tensor(state_dict, SEQ_CONFIG_KEY)
+    if cfg_tensor.ndim != 1 or cfg_tensor.numel() != 6:
+        raise ValueError(
+            f"Checkpoint {SEQ_CONFIG_KEY} must be a 1D tensor of length 6, got {tuple(cfg_tensor.shape)}."
+        )
+    tok_dim, state_dim, max_order, max_tokens_raw, seq_max_vocab, vocab_size_uni = (
+        int(x) for x in cfg_tensor.tolist()
+    )
+    seq_config = MinGRUConfig(
+        tok_dim=tok_dim,
+        state_dim=state_dim,
+        max_order=max_order,
+        max_tokens=None if max_tokens_raw == 0 else max_tokens_raw,
+        seq_max_vocab=seq_max_vocab,
+    )
+    branch = WriteGatedMinGRUBranch(
+        config=seq_config,
+        vocab_size=vocab_size_uni,
+        vocabulary_ngrams=vocabulary_ngrams,
+        idf_values=idf_values,
+        tier_specs=tier_specs,
+    )
+    te = branch.tied_embedder
+    with torch.no_grad():
+        for t, proj in enumerate(te.tier_projs):
+            assert isinstance(proj, torch.nn.Linear)
+            proj.weight.copy_(_layer_tensor(state_dict, f"{SEQ_TIER_PROJ_PREFIX}_{t}"))
+        te.order_weights.copy_(_layer_tensor(state_dict, "seq_order_weights"))
+        te.oov_emb.copy_(_layer_tensor(state_dict, "seq_oov_emb"))
+        te.emb_norm.weight.copy_(_layer_tensor(state_dict, "seq_emb_norm_weight"))
+        te.emb_norm.bias.copy_(_layer_tensor(state_dict, "seq_emb_norm_bias"))
+        branch.proj_fwd.weight.copy_(_layer_tensor(state_dict, "seq_proj_fwd_weight"))
+        branch.proj_fwd.bias.copy_(_layer_tensor(state_dict, "seq_proj_fwd_bias"))
+        branch.proj_bwd.weight.copy_(_layer_tensor(state_dict, "seq_proj_bwd_weight"))
+        branch.proj_bwd.bias.copy_(_layer_tensor(state_dict, "seq_proj_bwd_bias"))
+        branch.write_gate_fwd.weight.copy_(
+            _layer_tensor(state_dict, "seq_write_gate_fwd_weight")
+        )
+        branch.write_gate_fwd.bias.copy_(
+            _layer_tensor(state_dict, "seq_write_gate_fwd_bias")
+        )
+        branch.write_gate_bwd.weight.copy_(
+            _layer_tensor(state_dict, "seq_write_gate_bwd_weight")
+        )
+        branch.write_gate_bwd.bias.copy_(
+            _layer_tensor(state_dict, "seq_write_gate_bwd_bias")
+        )
+        branch.q_doc_proj.weight.copy_(
+            _layer_tensor(state_dict, "seq_q_doc_proj_weight")
+        )
+        branch.seq_norm.weight.copy_(_layer_tensor(state_dict, "seq_norm_weight"))
+        branch.seq_norm.bias.copy_(_layer_tensor(state_dict, "seq_norm_bias"))
+        branch.seq_scale.copy_(_layer_tensor(state_dict, "seq_scale"))
+    return branch
 
 
 def model_from_weight_state_dict(
@@ -308,6 +431,18 @@ def model_from_weight_state_dict(
         _layer_tensor(state_dict, f"{MLP_LAYER_PREFIX}_{i}")
         for i in range(num_mlp_layers)
     ]
+    seq_branch: WriteGatedMinGRUBranch | None = None
+    if f"{STATE_KEY_PREFIX}.{SEQ_CONFIG_KEY}" in state_dict:
+        if version != LUXICAL_V5_MODEL_FORMAT_VERSION:
+            raise ValueError(
+                f"Sequence branch checkpoints require format version {LUXICAL_V5_MODEL_FORMAT_VERSION}, got {version}."
+            )
+        seq_branch = _load_seq_branch_state(
+            state_dict,
+            vocabulary_ngrams=vocabulary_ngrams,
+            idf_values=idf_values,
+            tier_specs=tier_specs,
+        )
     dense = SparseToDenseNetwork(
         embedding_tiers=tier_specs,
         tier_layers=tier_layers,
@@ -315,7 +450,9 @@ def model_from_weight_state_dict(
         embedding_bag_dtype=effective_bag_dtype,
         tier_scales=tier_scales,
         tier_biases=tier_biases,
+        seq_branch=seq_branch,
     )
+    dense.eval()
 
     thermal_layout = None
     if f"{STATE_KEY_PREFIX}.{THERMAL_TEMPERATURES_KEY}" in state_dict:
