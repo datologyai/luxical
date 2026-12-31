@@ -16,7 +16,6 @@ from embeval.finetune import (
     HEAD_CHECKPOINT_FILENAME,
     LARGE_FINETUNE_TRAIN_ROWS,
     FinetuneConfig,
-    _rows_sharded,
     _slice_sharded,
     cache_tfidf,
     default_finetune_config,
@@ -452,7 +451,7 @@ def test_sharded_row_batches_match_the_full_projection() -> None:
         np.testing.assert_allclose(by_row, full, rtol=1e-5, atol=1e-5)
         order = np.array([4, 1, 5, 0, 2], dtype=np.int64)
         gathered = (
-            embedder.project_sparse_to_dense(_rows_sharded(features, order))
+            embedder.project_sparse_to_dense(features.select_rows(order))
             .detach()
             .numpy()
         )
@@ -515,9 +514,7 @@ def test_tiered_embedder_slice_gather_and_finetune() -> None:
 
     order = np.array([5, 0, 3, 1, 6, 2], dtype=np.int64)
     gathered = (
-        embedder.project_sparse_to_dense(_rows_sharded(features, order))
-        .detach()
-        .numpy()
+        embedder.project_sparse_to_dense(features.select_rows(order)).detach().numpy()
     )
     np.testing.assert_allclose(gathered, full[order], rtol=1e-5, atol=1e-5)
 

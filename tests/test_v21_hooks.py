@@ -6,12 +6,17 @@ import numpy as np
 import pyarrow as pa
 import torch
 
-from luxical._native import NativeSpaceSavingSummary, gather_sharded_rows, hash_ngrams
+from luxical._native import NativeSpaceSavingSummary, hash_ngrams
 from luxical.checkpoints import load_model, save_model
 from luxical.lexical_features import LexicalFeatureExtractor
 from luxical.model import LuxicalEmbeddingModel
 from luxical.ngrams import space_saving_ngram_summary
-from luxical.sparse_to_dense import EmbeddingTierSpec, SparseToDenseNetwork
+from luxical.sparse_to_dense import (
+    EmbeddingTierSpec,
+    ShardedCsrBatch,
+    SparseToDenseNetwork,
+    TierCsrBatch,
+)
 from luxical.tokenization import ArrowTokenizer
 
 
@@ -71,16 +76,22 @@ def test_native_space_saving_update_texts_matches_token_stream() -> None:
     assert collisions == ref.hash_collisions_skipped
 
 
-def test_gather_sharded_rows_matches_slice() -> None:
+def test_sharded_csr_batch_select_rows_matches_slice() -> None:
     # 3 docs, 2 shards each => 6 bags
-    offsets = np.array([0, 1, 2, 2, 4, 5, 5], dtype=np.int64)
-    indices = np.array([10, 11, 20, 21, 30], dtype=np.int64)
-    values = np.array([1.0, 2.0, 3.0, 4.0, 5.0], dtype=np.float32)
-    rows = np.array([2, 0, 1], dtype=np.int64)
-    out_off, out_idx, out_val = gather_sharded_rows(offsets, indices, values, rows, 2)
-    np.testing.assert_array_equal(out_off, [0, 1, 1, 2, 3, 3, 5])
-    np.testing.assert_array_equal(out_idx, [30, 10, 11, 20, 21])
-    np.testing.assert_array_equal(out_val, [5.0, 1.0, 2.0, 3.0, 4.0])
+    tier = TierCsrBatch(
+        vocab_size=64,
+        num_shards=2,
+        offsets=torch.tensor([0, 1, 2, 2, 4, 5, 5], dtype=torch.int64),
+        indices=torch.tensor([10, 11, 20, 21, 30], dtype=torch.int64),
+        values=torch.tensor([1.0, 2.0, 3.0, 4.0, 5.0], dtype=torch.float32),
+    )
+    batch = ShardedCsrBatch(batch_size=3, vocab_size=64, tiers=(tier,))
+    gathered = batch.select_rows([2, 0, 1])
+    assert gathered.batch_size == 3
+    out_tier = gathered.tiers[0]
+    np.testing.assert_array_equal(out_tier.offsets.numpy(), [0, 1, 1, 2, 3, 3, 5])
+    np.testing.assert_array_equal(out_tier.indices.numpy(), [30, 10, 11, 20, 21])
+    np.testing.assert_array_equal(out_tier.values.numpy(), [5.0, 1.0, 2.0, 3.0, 4.0])
 
 
 def test_load_model_mmap_and_fp16_embedding_bag(tmp_path: Path) -> None:

@@ -11,7 +11,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from numpy.typing import NDArray
 
-from luxical._native import embedding_bag_u8_cpu, shard_csr_tiers
+from luxical._native import embedding_bag_u8_cpu, gather_sharded_rows, shard_csr_tiers
 from luxical._triton_u8 import embedding_bag_u8_cuda
 from luxical.misc_utils import l2_normalize
 
@@ -93,6 +93,40 @@ class TierCsrBatch:
             values=self.values.pin_memory(),
         )
 
+    def select_rows(
+        self, row_indices: Sequence[int] | NDArray[np.integer] | torch.Tensor
+    ) -> TierCsrBatch:
+        """Gather a compact CPU minibatch for arbitrary (e.g. shuffled) document rows."""
+        if self.device.type != "cpu":
+            raise ValueError("select_rows requires a CPU TierCsrBatch.")
+        rows = _as_contiguous_row_indices(row_indices)
+        out_offsets, out_indices, out_values = gather_sharded_rows(
+            np.ascontiguousarray(self.offsets.numpy(), dtype=np.int64),
+            np.ascontiguousarray(self.indices.numpy(), dtype=np.int64),
+            np.ascontiguousarray(self.values.numpy(), dtype=np.float32),
+            rows,
+            self.num_shards,
+        )
+        return TierCsrBatch(
+            vocab_size=self.vocab_size,
+            num_shards=self.num_shards,
+            offsets=torch.from_numpy(out_offsets),
+            indices=torch.from_numpy(out_indices),
+            values=torch.from_numpy(out_values),
+        )
+
+
+def _as_contiguous_row_indices(
+    row_indices: Sequence[int] | NDArray[np.integer] | torch.Tensor,
+) -> NDArray[np.int64]:
+    if isinstance(row_indices, torch.Tensor):
+        arr = np.ascontiguousarray(row_indices.detach().cpu().numpy(), dtype=np.int64)
+    else:
+        arr = np.ascontiguousarray(row_indices, dtype=np.int64)
+    if arr.ndim != 1:
+        raise ValueError(f"row_indices must be 1D, got shape {arr.shape}.")
+    return arr
+
 
 @dataclass(frozen=True)
 class ShardedCsrBatch:
@@ -134,6 +168,24 @@ class ShardedCsrBatch:
             batch_size=self.batch_size,
             vocab_size=self.vocab_size,
             tiers=tuple(tier.pin_memory() for tier in self.tiers),
+        )
+
+    def select_rows(
+        self, row_indices: Sequence[int] | NDArray[np.integer] | torch.Tensor
+    ) -> ShardedCsrBatch:
+        """Gather a compact CPU minibatch for the given document row indices.
+
+        Useful for multi-epoch training / fine-tuning where a corpus is featurized
+        once on CPU and shuffled minibatches are drawn across epochs without
+        re-tokenizing.
+        """
+        if self.device.type != "cpu":
+            raise ValueError("select_rows requires a CPU ShardedCsrBatch.")
+        rows = _as_contiguous_row_indices(row_indices)
+        return ShardedCsrBatch(
+            batch_size=int(rows.shape[0]),
+            vocab_size=self.vocab_size,
+            tiers=tuple(tier.select_rows(rows) for tier in self.tiers),
         )
 
 

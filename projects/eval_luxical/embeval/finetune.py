@@ -24,8 +24,6 @@ from numpy.typing import NDArray
 from tqdm.auto import tqdm
 from tqdm.contrib.logging import logging_redirect_tqdm
 
-from luxical._native import gather_sharded_rows as _gather_sharded_rows
-
 from embeval._parquet_utils import (
     parquet_fspath,
     read_parquet_schema,
@@ -233,37 +231,6 @@ def _slice_sharded(
     )
 
 
-def _rows_tier(tier: TierCsrBatch, row_indices: NDArray[np.int64]) -> TierCsrBatch:
-    out_offsets, out_indices, out_values = _gather_sharded_rows(
-        np.ascontiguousarray(tier.offsets.numpy(), dtype=np.int64),
-        np.ascontiguousarray(tier.indices.numpy(), dtype=np.int64),
-        np.ascontiguousarray(tier.values.numpy(), dtype=np.float32),
-        row_indices,
-        tier.num_shards,
-    )
-    return TierCsrBatch(
-        vocab_size=tier.vocab_size,
-        num_shards=tier.num_shards,
-        offsets=torch.from_numpy(out_offsets),
-        indices=torch.from_numpy(out_indices),
-        values=torch.from_numpy(out_values),
-    )
-
-
-def _rows_sharded(
-    features: ShardedCsrBatch,
-    row_indices: NDArray[np.int64],
-) -> ShardedCsrBatch:
-    if features.device.type != "cpu":
-        raise ValueError("Cached TF-IDF batches must live on CPU.")
-    contiguous_rows = np.ascontiguousarray(row_indices, dtype=np.int64)
-    return ShardedCsrBatch(
-        batch_size=int(contiguous_rows.shape[0]),
-        vocab_size=features.vocab_size,
-        tiers=tuple(_rows_tier(tier, contiguous_rows) for tier in features.tiers),
-    )
-
-
 @contextmanager
 def _evaluating(*modules: nn.Module) -> Iterator[None]:
     was_training = [module.training for module in modules]
@@ -465,7 +432,7 @@ def _train_joint(
                 loss = batch_loss(
                     head(
                         embedder.project_sparse_to_dense(
-                            _rows_sharded(features, rows).to(device)
+                            features.select_rows(rows).to(device)
                         )
                     ),
                     targets,
