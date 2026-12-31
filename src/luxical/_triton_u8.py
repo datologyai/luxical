@@ -93,9 +93,9 @@ def embedding_bag_u8_cuda(
     qweight_c = qweight.contiguous()
     scales_c = scales.contiguous()
     biases_c = biases.contiguous()
-    indices_c = indices.to(dtype=torch.int64).contiguous()
-    offsets_c = offsets.to(dtype=torch.int64).contiguous()
-    weights_c = weights.to(dtype=torch.float32).contiguous()
+    indices_c = indices.contiguous()
+    offsets_c = offsets.contiguous()
+    weights_c = weights.contiguous()
 
     out = torch.empty((num_bags, dim), dtype=torch.float32, device=qweight.device)
     block_d = min(1024, max(16, _next_power_of_two(dim)))

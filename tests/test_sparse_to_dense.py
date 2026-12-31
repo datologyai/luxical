@@ -11,6 +11,7 @@ import torch.nn.functional as F
 from luxical.misc_utils import csr_matrix_to_torch, l2_normalize
 from luxical.sparse_to_dense import (
     EmbeddingTierSpec,
+    SparseTieredEmbeddingBag,
     SparseToDenseNetwork,
     shard_csr,
     tier_index_ranges,
@@ -145,6 +146,7 @@ def test_sparse_to_dense_torch_module_gradients_match_reference_on_cpu() -> None
         _reference_forward(bow_csr_tensor, [ref_emb], [ref_dense], tiers) * target
     ).sum().backward()
 
+    assert isinstance(module.embedding_bag, SparseTieredEmbeddingBag)
     bag_grad = module.embedding_bag.tier_weights[0].grad
     dense_grad = module.dense_layers[0].grad
     assert bag_grad is not None and ref_emb.grad is not None
@@ -186,6 +188,7 @@ def test_sharded_sparse_to_dense_matches_block_sparse_reference_and_gradients() 
     target = torch.randn_like(out)
     (out * target).sum().backward()
     (ref_out * target).sum().backward()
+    assert isinstance(module.embedding_bag, SparseTieredEmbeddingBag)
     bag_grad = module.embedding_bag.tier_weights[0].grad
     assert bag_grad is not None and ref_embedding.grad is not None
     assert module.dense_layers[0].grad is not None and ref_dense.grad is not None
@@ -251,6 +254,7 @@ def test_tiered_sparse_to_dense_matches_block_sparse_reference_and_gradients() -
     target = torch.randn_like(out)
     (out * target).sum().backward()
     (ref_out * target).sum().backward()
+    assert isinstance(module.embedding_bag, SparseTieredEmbeddingBag)
     for w_param, ref_p in zip(
         module.embedding_bag.tier_weights, ref_tier_params, strict=True
     ):
@@ -322,7 +326,7 @@ def test_sparse_to_dense_zero_output_maps_to_uniform_unit_vector() -> None:
 
 
 def test_quantize_rows_asymmetric_u8_handles_edge_cases() -> None:
-    from luxical.sparse_to_dense import (
+    from luxical.quantization import (
         dequantize_rows_asymmetric_u8,
         quantize_rows_asymmetric_u8,
     )
@@ -376,7 +380,7 @@ def test_quantized_u8_embedding_bag_matches_f32_multi_tier_and_dequantize() -> N
         dense_layers=[d1.clone(), d2.clone()],
     )
     u8_net = f32_net.with_quantized_embedding_bag()
-    assert u8_net.is_embedding_bag_quantized
+    assert u8_net.embedding_bag.is_quantized
     assert not u8_net.training
 
     batch = f32_net.shard_csr(csr)
@@ -388,7 +392,7 @@ def test_quantized_u8_embedding_bag_matches_f32_multi_tier_and_dequantize() -> N
 
     # Verify Rust CPU kernel matches standard F.embedding_bag on dequantized weights.
     deq_net = u8_net.with_dequantized_embedding_bag()
-    assert not deq_net.is_embedding_bag_quantized
+    assert not deq_net.embedding_bag.is_quantized
     torch.testing.assert_close(
         u8_net.embedding_bag(batch),
         deq_net.embedding_bag(batch),

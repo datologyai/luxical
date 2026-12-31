@@ -16,10 +16,11 @@ from safetensors.torch import save as save_safetensors_bytes
 from luxical.lexical_features import LexicalFeatureExtractor
 from luxical.misc_utils import open_binary_path, open_text_path
 from luxical.model import LuxicalEmbeddingModel
+from luxical.quantization import dequantize_rows_asymmetric_u8
 from luxical.sparse_to_dense import (
     EmbeddingTierSpec,
+    QuantizedSparseTieredEmbeddingBag,
     SparseToDenseNetwork,
-    dequantize_rows_asymmetric_u8,
 )
 from luxical.thermal import ThermalEmbeddingLayout
 from luxical.tokenization import ArrowTokenizer
@@ -143,7 +144,7 @@ def model_to_tensor_state_dict(
 
     extractor = model.lexical_feature_extractor
     projector = model.dense_projector
-    is_bag_quantized = projector.is_embedding_bag_quantized
+    embedding_bag = projector.embedding_bag
 
     # Luxical 2.0+ does not target v1 for new models, but v1 serialization is retained so
     # loaded 1.x models (which require the post-embedding ReLU absent from v4/v5) can still
@@ -151,7 +152,7 @@ def model_to_tensor_state_dict(
     if projector.has_legacy_embedding_relu:
         if model.thermal_layout is not None:
             raise ValueError("Legacy v1 checkpoints do not support thermal_layout.")
-        if is_bag_quantized:
+        if embedding_bag.is_quantized:
             raise ValueError("Legacy v1 checkpoints do not support quantized weights.")
         ngram_keys, ngram_values = extractor.unpacked_ngram_map
         put("version", torch.tensor([1], dtype=torch.int64))
@@ -174,22 +175,22 @@ def model_to_tensor_state_dict(
         [s.vocab_size, s.embedding_dim, s.num_shards] for s in projector.embedding_tiers
     ]
     put(EMBEDDING_TIER_SPECS_KEY, torch.tensor(tier_rows, dtype=torch.int64))
-    if is_bag_quantized:
-        for t, (q_logical, scale, bias) in enumerate(
-            zip(
-                projector.embedding_bag.tier_layers_logical(),
-                projector.embedding_bag.tier_scales,
-                projector.embedding_bag.tier_biases,
-                strict=True,
-            )
-        ):
+    if isinstance(embedding_bag, QuantizedSparseTieredEmbeddingBag):
+        for t, tier in enumerate(embedding_bag.tiers):
             put(
-                f"{EMBEDDING_TIER_WEIGHT_PREFIX}_{t}", _cpu_copy(q_logical, torch.uint8)
+                f"{EMBEDDING_TIER_WEIGHT_PREFIX}_{t}",
+                _cpu_copy(tier.qweight.T, torch.uint8),
             )
-            put(f"{EMBEDDING_TIER_SCALE_PREFIX}_{t}", _cpu_copy(scale, torch.float32))
-            put(f"{EMBEDDING_TIER_BIAS_PREFIX}_{t}", _cpu_copy(bias, torch.float32))
+            put(
+                f"{EMBEDDING_TIER_SCALE_PREFIX}_{t}",
+                _cpu_copy(tier.scales, torch.float32),
+            )
+            put(
+                f"{EMBEDDING_TIER_BIAS_PREFIX}_{t}",
+                _cpu_copy(tier.biases, torch.float32),
+            )
     else:
-        for t, layer in enumerate(projector.embedding_bag.tier_layers_logical()):
+        for t, layer in enumerate(embedding_bag.tier_layers_logical()):
             put(f"{EMBEDDING_TIER_WEIGHT_PREFIX}_{t}", _cpu_copy(layer, torch.float32))
 
     mlp_layers = list(projector.dense_layers)

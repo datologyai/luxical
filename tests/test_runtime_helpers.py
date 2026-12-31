@@ -14,6 +14,7 @@ from luxical.ngrams import space_saving_ngram_summary
 from luxical.sparse_to_dense import (
     EmbeddingTierSpec,
     ShardedCsrBatch,
+    SparseTieredEmbeddingBag,
     SparseToDenseNetwork,
     TierCsrBatch,
 )
@@ -116,9 +117,10 @@ def test_load_model_mmap_and_fp16_embedding_bag(tmp_path: Path) -> None:
 
     loaded_fp32 = load_model(ckpt)
     loaded_fp16 = load_model(ckpt, embedding_bag_dtype=torch.float16)
-    assert (
-        loaded_fp16.dense_projector.embedding_bag.tier_weights[0].dtype == torch.float16
+    assert isinstance(
+        loaded_fp16.dense_projector.embedding_bag, SparseTieredEmbeddingBag
     )
+    assert loaded_fp16.dense_projector.embedding_bag.weight_dtype == torch.float16
     assert loaded_fp16.dense_projector.dense_layers[0].dtype == torch.float32
 
     texts = ["alpha beta", "gamma"]

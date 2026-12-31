@@ -17,6 +17,7 @@ from .lexical_features import LexicalFeatureExtractor
 from .model import LuxicalEmbeddingModel
 from .sparse_to_dense import (
     EmbeddingTierSpec,
+    QuantizedSparseTieredEmbeddingBag,
     ShardedCsrBatch,
     SparseTieredEmbeddingBag,
     SparseToDenseNetwork,
@@ -40,6 +41,7 @@ __all__ = [
     "EmbeddingTierSpec",
     "LexicalFeatureExtractor",
     "LuxicalEmbeddingModel",
+    "QuantizedSparseTieredEmbeddingBag",
     "ShardedCsrBatch",
     "SparseTieredEmbeddingBag",
     "SparseToDenseNetwork",

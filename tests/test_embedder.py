@@ -24,7 +24,7 @@ from luxical.checkpoints import (
 )
 from luxical.lexical_features import LexicalFeatureExtractor
 from luxical.ngrams import NgramSummary
-from luxical.sparse_to_dense import EmbeddingTierSpec
+from luxical.sparse_to_dense import EmbeddingTierSpec, SparseTieredEmbeddingBag
 from tests.testing_utils import (
     assert_same_model_state,
     create_test_arrow_tokenizer,
@@ -191,6 +191,7 @@ def test_initialize_model_from_ngram_summary() -> None:
     assert model.lexical_feature_extractor.vocabulary_ngrams.shape[0] == 3
     assert model.lexical_feature_extractor.idf_values.shape[0] == 3
     assert len(model.lexical_feature_extractor.ngram_keys) == 3
+    assert isinstance(model.dense_projector.embedding_bag, SparseTieredEmbeddingBag)
     assert model.dense_projector.embedding_bag.tier_weights[0].T.shape == (5, 3)
     assert model.dense_projector.dense_layers[0].shape == (4, 5)
     assert np.all(model.lexical_feature_extractor.idf_values > 0)
@@ -254,6 +255,7 @@ def test_sharded_model_build_and_checkpoint_roundtrip(tmp_path) -> None:
     assert model.dense_projector.embedding_tiers == (
         EmbeddingTierSpec(vocab_size=5, embedding_dim=4, num_shards=3),
     )
+    assert isinstance(model.dense_projector.embedding_bag, SparseTieredEmbeddingBag)
     assert model.dense_projector.embedding_bag.tier_weights[0].shape == (5, 4)
     assert model.dense_projector.dense_layers[0].shape == (8, 12)
 
@@ -399,6 +401,7 @@ def test_snapshot_model_isolates_weights_from_mutations(tmp_path) -> None:
     texts = ["luxical sparse runtime", "dense model"]
     before = model.batch_embed_texts(texts)
     snap = snapshot_model(model)
+    assert isinstance(model.dense_projector.embedding_bag, SparseTieredEmbeddingBag)
     with torch.no_grad():
         model.dense_projector.embedding_bag.tier_weights[0].add_(5.0)
     save_checkpoint_snapshot(snap, tmp_path / "snap")
@@ -477,7 +480,7 @@ def test_quantized_u8_model_v5_checkpoint_roundtrip_and_v4_compat(tmp_path) -> N
     assert "embedder.ngram_vals" not in f32_v5_state
 
     q_model = f32_model.with_quantized_embedding_bag()
-    assert q_model.dense_projector.is_embedding_bag_quantized
+    assert q_model.dense_projector.embedding_bag.is_quantized
     q_state = model_to_tensor_state_dict(q_model)
     assert int(q_state["embedder.version"].item()) == CURRENT_MODEL_FORMAT_VERSION
     assert "embedder.ngram_keys" not in q_state
@@ -494,7 +497,7 @@ def test_quantized_u8_model_v5_checkpoint_roundtrip_and_v4_compat(tmp_path) -> N
 
     # Model-level with_dequantized_embedding_bag() returns a trainable float32 model.
     deq_model = q_model.with_dequantized_embedding_bag()
-    assert not deq_model.dense_projector.is_embedding_bag_quantized
+    assert not deq_model.dense_projector.embedding_bag.is_quantized
     deq_model.train(True)
     np.testing.assert_allclose(
         deq_model.batch_embed_texts(texts), q_emb, rtol=1e-5, atol=1e-5
@@ -504,14 +507,14 @@ def test_quantized_u8_model_v5_checkpoint_roundtrip_and_v4_compat(tmp_path) -> N
     v5_dir = tmp_path / "v5_quantized"
     save_model(q_model, v5_dir)
     reloaded = load_model(v5_dir)
-    assert reloaded.dense_projector.is_embedding_bag_quantized
+    assert reloaded.dense_projector.embedding_bag.is_quantized
     np.testing.assert_array_equal(reloaded.batch_embed_texts(texts), q_emb)
 
     # fsspec memory:// roundtrip.
     uri = f"memory://luxical-v5-{uuid.uuid4().hex}"
     save_model(q_model, uri)
     reloaded_mem = load_model(uri)
-    assert reloaded_mem.dense_projector.is_embedding_bag_quantized
+    assert reloaded_mem.dense_projector.embedding_bag.is_quantized
     np.testing.assert_array_equal(reloaded_mem.batch_embed_texts(texts), q_emb)
 
     # Loading a legacy v4 checkpoint with embedding_bag_dtype=torch.uint8 quantizes on load.
@@ -523,12 +526,12 @@ def test_quantized_u8_model_v5_checkpoint_roundtrip_and_v4_compat(tmp_path) -> N
     loaded_q_from_v4 = model_from_weight_state_dict(
         f32_model.tokenizer, v4_state, embedding_bag_dtype=torch.uint8
     )
-    assert loaded_q_from_v4.dense_projector.is_embedding_bag_quantized
+    assert loaded_q_from_v4.dense_projector.embedding_bag.is_quantized
     np.testing.assert_array_equal(loaded_q_from_v4.batch_embed_texts(texts), q_emb)
 
     # Loading a v5 quantized checkpoint with explicit float32 dequantizes cleanly.
     dequantized = load_model(v5_dir, embedding_bag_dtype=torch.float32)
-    assert not dequantized.dense_projector.is_embedding_bag_quantized
+    assert not dequantized.dense_projector.embedding_bag.is_quantized
     np.testing.assert_allclose(
         dequantized.batch_embed_texts(texts), q_emb, rtol=1e-5, atol=1e-5
     )
