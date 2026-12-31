@@ -469,7 +469,9 @@ def model_from_weight_state_dict(
     )
     dense.eval()
     if build_sequence_lookup_table and sequence_encoder is not None:
-        sequence_encoder.build_lookup_table(dense.embedding_bag)
+        sequence_encoder.lookup_table = sequence_encoder.compute_inference_lookup_table(
+            dense.embedding_bag
+        )
 
     thermal_layout = None
     if f"{STATE_KEY_PREFIX}.{THERMAL_TEMPERATURES_KEY}" in state_dict:

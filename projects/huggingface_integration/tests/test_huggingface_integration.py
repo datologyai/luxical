@@ -203,8 +203,7 @@ def test_huggingface_wrapper_supports_sequence_encoder_hybrid_v5_checkpoint(
             token_dim=8, state_dim=8, max_ngram_order=3, max_tokens=32
         ),
     )
-    model.eval()
-    model.build_sequence_lookup_table()
+    model = model.eval().with_sequence_lookup_table()
     export_dir = export_to_huggingface(model, tmp_path / "hybrid_hf")
     wrapped = AutoModel.from_pretrained(export_dir, trust_remote_code=True)
     texts = ["luxical sparse runtime", "runtime sparse luxical", ""]

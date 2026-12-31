@@ -552,9 +552,29 @@ class SequenceEncoder(nn.Module):
     def max_ngram_order(self) -> int:
         return self.tied_embedder.max_ngram_order
 
-    def clear_lookup_table(self) -> None:
-        """Clear any precomputed CPU inference lookup table."""
-        self.lookup_table = None
+    def _with_lookup_table(
+        self, lookup_table: SequenceLookupTable | None
+    ) -> SequenceEncoder:
+        """Return a shallow view sharing all submodules/parameters with a different ``lookup_table``."""
+        clone = object.__new__(SequenceEncoder)
+        nn.Module.__init__(clone)
+        clone.config = self.config
+        clone.vocab_size = self.vocab_size
+        clone.token_dim = self.token_dim
+        clone.state_dim = self.state_dim
+        clone.output_dim = self.output_dim
+        clone.max_tokens = self.max_tokens
+        clone.tied_embedder = self.tied_embedder
+        clone.proj_fwd = self.proj_fwd
+        clone.proj_bwd = self.proj_bwd
+        clone.write_gate_fwd = self.write_gate_fwd
+        clone.write_gate_bwd = self.write_gate_bwd
+        clone.q_doc_proj = self.q_doc_proj
+        clone.seq_norm = self.seq_norm
+        clone.seq_scale = self.seq_scale
+        clone.lookup_table = lookup_table
+        clone.training = self.training
+        return clone
 
     def __getstate__(self) -> dict[str, Any]:
         state = super().__getstate__()
@@ -565,7 +585,7 @@ class SequenceEncoder(nn.Module):
         if mode and self.lookup_table is not None:
             raise RuntimeError(
                 "Cannot switch SequenceEncoder to training mode while lookup_table is populated. "
-                "Call clear_lookup_table() (or model.clear_sequence_lookup_table()) first, "
+                "Set sequence_encoder.lookup_table = None (or use model.without_sequence_lookup_table()), "
                 "or load with load_model(..., build_sequence_lookup_table=False)."
             )
         return super().train(mode)
@@ -583,7 +603,7 @@ class SequenceEncoder(nn.Module):
         if self.lookup_table is not None:
             raise RuntimeError(
                 "Cannot load weights into SequenceEncoder while lookup_table is populated. "
-                "Call clear_lookup_table() first."
+                "Set sequence_encoder.lookup_table = None first."
             )
         super()._load_from_state_dict(
             state_dict,
@@ -615,13 +635,13 @@ class SequenceEncoder(nn.Module):
         return self.seq_scale.to(dtype=normed.dtype) * F.normalize(normed, dim=-1)
 
     @torch.no_grad()
-    def compute_lookup_table(
+    def compute_inference_lookup_table(
         self,
         embedding_bag: SparseTieredEmbeddingBag,
         *,
         chunk_size: int = DEFAULT_LOOKUP_TABLE_CHUNK_SIZE,
     ) -> SequenceLookupTable:
-        """Precompute an asymmetric ``uint8`` CPU lookup table from tied tier embeddings and encoder projections."""
+        """Precompute an asymmetric ``uint8`` CPU inference lookup table from tied tier embeddings and encoder projections."""
         te = self.tied_embedder
         d = self.state_dim
         row_width = 5 * d + 2
@@ -740,17 +760,6 @@ class SequenceEncoder(nn.Module):
                 te.unigram_vidx.detach().cpu().numpy(), dtype=np.int32
             ),
         )
-
-    def build_lookup_table(
-        self,
-        embedding_bag: SparseTieredEmbeddingBag,
-        *,
-        chunk_size: int = DEFAULT_LOOKUP_TABLE_CHUNK_SIZE,
-    ) -> SequenceLookupTable:
-        """Compute and attach ``self.lookup_table`` for fast CPU eval inference."""
-        table = self.compute_lookup_table(embedding_bag, chunk_size=chunk_size)
-        self.lookup_table = table
-        return table
 
     def forward_padded(
         self,

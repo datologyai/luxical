@@ -14,7 +14,7 @@ from luxical.lexical_features import (
     LexicalFeatureExtractor,
     flatten_tokenized_documents,
 )
-from luxical.sequence import SequenceEncoder, SequenceLookupTable
+from luxical.sequence import SequenceEncoder
 from luxical.sparse_to_dense import (
     ShardedCsrBatch,
     SparseToDenseNetwork,
@@ -79,18 +79,31 @@ class LuxicalEmbeddingModel:
     def has_sequence_encoder(self) -> bool:
         return self.sequence_encoder is not None
 
-    def build_sequence_lookup_table(self) -> SequenceLookupTable | None:
-        """Build and attach the CPU inference lookup table on ``self.sequence_encoder`` (no-op if None)."""
-        if self.sequence_encoder is None:
-            return None
-        return self.sequence_encoder.build_lookup_table(
-            self.dense_projector.embedding_bag
+    def with_sequence_lookup_table(self) -> LuxicalEmbeddingModel:
+        """Return a shallow copy in eval mode with ``sequence_encoder.lookup_table`` precomputed.
+
+        Unchanged components (tokenizer, lexical extractor, embedding bag, MLP weights,
+        thermal layout) are shared with ``self``.
+        """
+        return LuxicalEmbeddingModel(
+            tokenizer=self.tokenizer,
+            lexical_feature_extractor=self.lexical_feature_extractor,
+            dense_projector=self.dense_projector.with_sequence_lookup_table(),
+            thermal_layout=self.thermal_layout,
         )
 
-    def clear_sequence_lookup_table(self) -> None:
-        """Clear any precomputed CPU inference lookup table on ``self.sequence_encoder``."""
-        if self.sequence_encoder is not None:
-            self.sequence_encoder.clear_lookup_table()
+    def without_sequence_lookup_table(self) -> LuxicalEmbeddingModel:
+        """Return a shallow copy with ``sequence_encoder.lookup_table`` cleared (ready for ``.train()``).
+
+        Unchanged components (tokenizer, lexical extractor, embedding bag, MLP weights,
+        thermal layout) are shared with ``self``.
+        """
+        return LuxicalEmbeddingModel(
+            tokenizer=self.tokenizer,
+            lexical_feature_extractor=self.lexical_feature_extractor,
+            dense_projector=self.dense_projector.without_sequence_lookup_table(),
+            thermal_layout=self.thermal_layout,
+        )
 
     @property
     def device(self) -> torch.device:

@@ -89,8 +89,8 @@ def test_pure_bow_model_has_none_sequence_encoder() -> None:
     bow_model = create_test_model()
     assert bow_model.sequence_encoder is None
     assert not bow_model.has_sequence_encoder
-    assert bow_model.build_sequence_lookup_table() is None
-    bow_model.clear_sequence_lookup_table()
+    assert bow_model.with_sequence_lookup_table().sequence_encoder is None
+    assert bow_model.without_sequence_lookup_table().sequence_encoder is None
 
 
 def test_lookup_table_rust_matches_pytorch_with_oov_and_multigram() -> None:
@@ -120,14 +120,15 @@ def test_lookup_table_rust_matches_pytorch_with_oov_and_multigram() -> None:
             model.dense_projector.embedding_bag,
             native_featurizer=model.lexical_feature_extractor.native_featurizer,
         )
-        table = model.build_sequence_lookup_table()
-        assert isinstance(table, SequenceLookupTable)
-        assert encoder.lookup_table is table
-        z_rust = encoder.forward_ragged(
+        fast_model = model.with_sequence_lookup_table()
+        assert encoder.lookup_table is None  # shallow copy does not mutate original
+        assert fast_model.sequence_encoder is not None
+        assert isinstance(fast_model.sequence_encoder.lookup_table, SequenceLookupTable)
+        z_rust = fast_model.sequence_encoder.forward_ragged(
             sharded.flat_tokens,
             sharded.doc_offsets,
-            model.dense_projector.embedding_bag,
-            native_featurizer=model.lexical_feature_extractor.native_featurizer,
+            fast_model.dense_projector.embedding_bag,
+            native_featurizer=fast_model.lexical_feature_extractor.native_featurizer,
         )
 
     assert z_rust.shape == z_torch.shape == (len(texts), 2 * encoder.state_dim)
@@ -159,8 +160,11 @@ def test_max_vocab_size_cap_parity_between_rust_and_pytorch() -> None:
             model.dense_projector.embedding_bag,
             native_featurizer=model.lexical_feature_extractor.native_featurizer,
         )
-        table = encoder.build_lookup_table(model.dense_projector.embedding_bag)
+        table = encoder.compute_inference_lookup_table(
+            model.dense_projector.embedding_bag
+        )
         assert table.qtable.shape == (7, 5 * encoder.state_dim + 2)
+        encoder.lookup_table = table
         z_rust = encoder.forward_ragged(
             sharded.flat_tokens,
             sharded.doc_offsets,
@@ -198,9 +202,11 @@ def test_training_autograd_flows_to_bag_and_sequence_encoder_parameters() -> Non
 def test_v5_checkpoint_roundtrip_float_and_u8_without_lookup_table_on_disk(
     tmp_path: Path,
 ) -> None:
-    model = _build_hybrid_model(thermal=True, max_vocab_size=10)
-    model.eval()
-    model.build_sequence_lookup_table()
+    model = (
+        _build_hybrid_model(thermal=True, max_vocab_size=10)
+        .eval()
+        .with_sequence_lookup_table()
+    )
     texts = pa.array(
         ["luxical sparse dense runtime model", "dense model", None, ""],
         type=pa.string(),
@@ -228,7 +234,7 @@ def test_v5_checkpoint_roundtrip_float_and_u8_without_lookup_table_on_disk(
     loaded_no_table.train()  # must succeed when lookup_table is not populated
 
     # 2. Quantized u8 BoW + lookup-table sequence encoder v5 round-trip
-    q_model = model.quantize_embedding_bag()
+    q_model = model.with_quantized_embedding_bag()
     assert q_model.sequence_encoder is not None
     assert q_model.sequence_encoder.lookup_table is not None
     q_dir = tmp_path / "hybrid_u8"
@@ -246,7 +252,7 @@ def test_v5_checkpoint_roundtrip_float_and_u8_without_lookup_table_on_disk(
     np.testing.assert_allclose(q_emb, ref, atol=5e-2, rtol=5e-2)
 
     # 3. Dequantize back to float32 cleanly (clears lookup table so fine-tuning works)
-    deq = loaded_q.dequantize_embedding_bag()
+    deq = loaded_q.with_dequantized_embedding_bag()
     assert not deq.dense_projector.is_embedding_bag_quantized
     assert deq.sequence_encoder is not None
     assert deq.sequence_encoder.lookup_table is None
@@ -254,9 +260,7 @@ def test_v5_checkpoint_roundtrip_float_and_u8_without_lookup_table_on_disk(
 
 
 def test_embed_tokens_matches_embed_texts_for_hybrid_model() -> None:
-    model = _build_hybrid_model()
-    model.eval()
-    model.build_sequence_lookup_table()
+    model = _build_hybrid_model().eval().with_sequence_lookup_table()
     texts = ["luxical sparse dense runtime model", "", "unknown_tok"]
     tokens = model.tokenize(texts)
     with torch.inference_mode():
@@ -276,7 +280,7 @@ def test_hybrid_requires_tokens_on_sharded_batch() -> None:
 
 def test_quantized_bag_per_index_pytorch_matches_lookup_table_cpu() -> None:
     model = _build_hybrid_model(max_vocab_size=10)
-    q_model = model.quantize_embedding_bag()
+    q_model = model.with_quantized_embedding_bag()
     encoder = q_model.sequence_encoder
     assert encoder is not None and encoder.lookup_table is not None
     texts = [
@@ -293,12 +297,13 @@ def test_quantized_bag_per_index_pytorch_matches_lookup_table_cpu() -> None:
             q_model.dense_projector.embedding_bag,
             native_featurizer=q_model.lexical_feature_extractor.native_featurizer,
         )
-        q_model.clear_sequence_lookup_table()
-        via_torch = encoder.forward_ragged(
+        no_table_model = q_model.without_sequence_lookup_table()
+        assert no_table_model.sequence_encoder is not None
+        via_torch = no_table_model.sequence_encoder.forward_ragged(
             sharded.flat_tokens,
             sharded.doc_offsets,
-            q_model.dense_projector.embedding_bag,
-            native_featurizer=q_model.lexical_feature_extractor.native_featurizer,
+            no_table_model.dense_projector.embedding_bag,
+            native_featurizer=no_table_model.lexical_feature_extractor.native_featurizer,
         )
     np.testing.assert_allclose(
         via_table.numpy(), via_torch.numpy(), atol=3e-2, rtol=3e-2
@@ -306,12 +311,9 @@ def test_quantized_bag_per_index_pytorch_matches_lookup_table_cpu() -> None:
 
 
 def test_lookup_table_guards_train_and_load_state_dict() -> None:
-    model = _build_hybrid_model()
-    model.eval()
+    model = _build_hybrid_model().eval().with_sequence_lookup_table()
     encoder = model.sequence_encoder
-    assert encoder is not None
-    model.build_sequence_lookup_table()
-    assert encoder.lookup_table is not None
+    assert encoder is not None and encoder.lookup_table is not None
 
     with pytest.raises(RuntimeError, match="lookup_table"):
         model.train()
@@ -325,14 +327,13 @@ def test_lookup_table_guards_train_and_load_state_dict() -> None:
     with torch.inference_mode():
         before = model.embed_texts(texts).numpy()
 
-    model.clear_sequence_lookup_table()
-    assert encoder.lookup_table is None
+    encoder.lookup_table = None
     encoder.load_state_dict(sd)
     model.train()
     model.eval()
-    model.build_sequence_lookup_table()
+    rebuilt = model.with_sequence_lookup_table()
     with torch.inference_mode():
-        after = model.embed_texts(texts).numpy()
+        after = rebuilt.embed_texts(texts).numpy()
     assert not np.allclose(before, after, atol=1e-3)
 
 
@@ -361,9 +362,7 @@ def test_hybrid_bfloat16_forward_matches_fp32() -> None:
 
 
 def test_direct_dense_projector_call_without_featurizer_preserves_multigrams() -> None:
-    model = _build_hybrid_model(max_ngram_order=5)
-    model.eval()
-    model.build_sequence_lookup_table()
+    model = _build_hybrid_model(max_ngram_order=5).eval().with_sequence_lookup_table()
     texts = ["luxical sparse dense runtime model", "model runtime dense sparse luxical"]
     sharded = model.featurize_texts_to_sharded_csr(texts)
     with torch.inference_mode():
@@ -373,11 +372,10 @@ def test_direct_dense_projector_call_without_featurizer_preserves_multigrams() -
 
 
 def test_deepcopy_and_getstate_omit_lookup_table() -> None:
-    model = _build_hybrid_model()
-    model.eval()
+    model = _build_hybrid_model().eval().with_sequence_lookup_table()
     encoder = model.sequence_encoder
     assert encoder is not None
-    orig_table = model.build_sequence_lookup_table()
+    orig_table = encoder.lookup_table
     assert orig_table is not None
 
     assert encoder.__getstate__()["lookup_table"] is None
@@ -430,7 +428,7 @@ def test_tied_ngram_embedder_supports_arbitrary_order_and_large_vocab_ids() -> N
 
     with torch.inference_mode():
         via_torch = encoder.forward_ragged(seq, offsets, net.embedding_bag).numpy()
-        encoder.build_lookup_table(net.embedding_bag)
+        encoder.lookup_table = encoder.compute_inference_lookup_table(net.embedding_bag)
         via_table = encoder.forward_ragged(
             seq, offsets, net.embedding_bag, native_featurizer=featurizer
         ).numpy()

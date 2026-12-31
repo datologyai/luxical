@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import copy
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
@@ -676,7 +675,7 @@ class SparseToDenseNetwork(nn.Module):
         ):
             raise RuntimeError(
                 "Cannot load weights into SparseToDenseNetwork while sequence_encoder.lookup_table "
-                "is populated. Call sequence_encoder.clear_lookup_table() first."
+                "is populated. Set sequence_encoder.lookup_table = None first."
             )
         super()._load_from_state_dict(
             state_dict,
@@ -701,27 +700,66 @@ class SparseToDenseNetwork(nn.Module):
         if self.sequence_encoder is None:
             return []
         return self.sequence_encoder.encoder_parameters()
-    def _with_embedding_bag(
-        self, embedding_bag: TieredEmbeddingBag
+    def _shallow_replace(
+        self,
+        *,
+        embedding_bag: TieredEmbeddingBag | None = None,
+        sequence_encoder: SequenceEncoder | None = None,
+        replace_sequence_encoder: bool = False,
     ) -> SparseToDenseNetwork:
         clone = object.__new__(SparseToDenseNetwork)
         nn.Module.__init__(clone)
         clone._legacy_embedding_relu = self._legacy_embedding_relu
-        clone.embedding_bag = embedding_bag
+        clone.embedding_bag = (
+            self.embedding_bag if embedding_bag is None else embedding_bag
+        )
         clone.sequence_encoder = (
-            copy.deepcopy(self.sequence_encoder)
-            if self.sequence_encoder is not None
-            else None
+            sequence_encoder if replace_sequence_encoder else self.sequence_encoder
         )
         clone.dense_layers = self.dense_layers
+        clone.training = self.training
+        return clone
+
+    def _with_embedding_bag(
+        self, embedding_bag: TieredEmbeddingBag
+    ) -> SparseToDenseNetwork:
+        new_seq: SequenceEncoder | None = None
+        if self.sequence_encoder is not None:
+            table = (
+                self.sequence_encoder.compute_inference_lookup_table(embedding_bag)
+                if embedding_bag.is_quantized and embedding_bag.device.type == "cpu"
+                else None
+            )
+            new_seq = self.sequence_encoder._with_lookup_table(table)
+        clone = self._shallow_replace(
+            embedding_bag=embedding_bag,
+            sequence_encoder=new_seq,
+            replace_sequence_encoder=True,
+        )
         if embedding_bag.is_quantized:
             clone.eval()
-            if (
-                clone.sequence_encoder is not None
-                and embedding_bag.device.type == "cpu"
-            ):
-                clone.sequence_encoder.build_lookup_table(embedding_bag)
         return clone
+
+    def with_sequence_lookup_table(self) -> SparseToDenseNetwork:
+        """Return a shallow copy in eval mode with ``sequence_encoder.lookup_table`` precomputed."""
+        if self.sequence_encoder is None:
+            return self._shallow_replace()
+        table = self.sequence_encoder.compute_inference_lookup_table(self.embedding_bag)
+        clone = self._shallow_replace(
+            sequence_encoder=self.sequence_encoder._with_lookup_table(table),
+            replace_sequence_encoder=True,
+        )
+        clone.eval()
+        return clone
+
+    def without_sequence_lookup_table(self) -> SparseToDenseNetwork:
+        """Return a shallow copy with ``sequence_encoder.lookup_table`` cleared."""
+        if self.sequence_encoder is None:
+            return self._shallow_replace()
+        return self._shallow_replace(
+            sequence_encoder=self.sequence_encoder._with_lookup_table(None),
+            replace_sequence_encoder=True,
+        )
 
     def with_quantized_embedding_bag(self) -> SparseToDenseNetwork:
         """Return a shallow copy with an inference-only asymmetric ``uint8`` embedding bag."""
