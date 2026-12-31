@@ -244,7 +244,7 @@ def test_v5_checkpoint_roundtrip_float_and_u8_without_lookup_table_on_disk(
 
     loaded_q = load_model(q_dir)
     assert loaded_q.has_sequence_encoder
-    assert loaded_q.dense_projector.is_embedding_bag_quantized
+    assert loaded_q.dense_projector.embedding_bag.is_quantized
     assert loaded_q.sequence_encoder is not None
     assert loaded_q.sequence_encoder.lookup_table is not None
     q_emb = loaded_q.batch_embed_texts(texts)
@@ -253,7 +253,7 @@ def test_v5_checkpoint_roundtrip_float_and_u8_without_lookup_table_on_disk(
 
     # 3. Dequantize back to float32 cleanly (clears lookup table so fine-tuning works)
     deq = loaded_q.with_dequantized_embedding_bag()
-    assert not deq.dense_projector.is_embedding_bag_quantized
+    assert not deq.dense_projector.embedding_bag.is_quantized
     assert deq.sequence_encoder is not None
     assert deq.sequence_encoder.lookup_table is None
     np.testing.assert_allclose(deq.batch_embed_texts(texts), q_emb, atol=1e-2)

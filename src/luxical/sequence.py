@@ -18,11 +18,15 @@ from luxical._triton_sequence import (
     triton_scaled_layernorm,
     triton_sequence_scan_and_pool,
 )
-from luxical.sparse_to_dense import (
-    EmbeddingTierSpec,
-    SparseTieredEmbeddingBag,
+from luxical.quantization import (
     dequantize_rows_asymmetric_u8,
     quantize_rows_asymmetric_u8,
+)
+from luxical.sparse_to_dense import (
+    EmbeddingTierSpec,
+    QuantizedSparseTieredEmbeddingBag,
+    SparseTieredEmbeddingBag,
+    TieredEmbeddingBag,
     tier_index_ranges,
 )
 
@@ -146,9 +150,7 @@ def _pack_ragged_tokens(
             padded[i, :length] = flat_tokens[start : start + length]
     return (
         torch.from_numpy(padded).to(device=device),
-        torch.from_numpy(np.ascontiguousarray(capped_lengths, dtype=np.int64)).to(
-            device=device
-        ),
+        torch.from_numpy(capped_lengths).to(device=device),
     )
 
 
@@ -227,7 +229,7 @@ class TiedNgramEmbedder(nn.Module):
         orders = np.sum(vocab_u32 != _EMPTY_NGRAM_TOKEN, axis=1).astype(np.int64)
         self.register_buffer(
             "ngram_orders",
-            torch.from_numpy(np.ascontiguousarray(orders, dtype=np.int64)),
+            torch.from_numpy(orders),
             persistent=False,
         )
 
@@ -236,7 +238,7 @@ class TiedNgramEmbedder(nn.Module):
         idf_norm = idf_arr / max(idf_mean, 1e-6)
         self.register_buffer(
             "idf_norm",
-            torch.from_numpy(np.ascontiguousarray(idf_norm, dtype=np.float32)),
+            torch.from_numpy(idf_norm),
             persistent=False,
         )
 
@@ -265,7 +267,7 @@ class TiedNgramEmbedder(nn.Module):
         with np.errstate(over="ignore"):
             for col in range(order):
                 h = (h ^ vocab_u32[rows, col].astype(np.uint64)) * _FNV_PRIME_U64
-        return np.ascontiguousarray(h.view(np.int64), dtype=np.int64)
+        return h.view(np.int64)
 
     def _build_lookup_tables(self, vocab_u32: NDArray[np.uint32], width: int) -> None:
         # Order 1 (unigrams): O(1) lookup table [vocab_size] -> global vocab_idx or -1.
@@ -288,10 +290,8 @@ class TiedNgramEmbedder(nn.Module):
             if rows.size > 0:
                 raw_hashes = self._fnv1a_hash_order_np(vocab_u32, rows, order)
                 sort_idx = np.argsort(raw_hashes)
-                sorted_hashes = np.ascontiguousarray(
-                    raw_hashes[sort_idx], dtype=np.int64
-                )
-                sorted_vidx = np.ascontiguousarray(rows[sort_idx], dtype=np.int32)
+                sorted_hashes = raw_hashes[sort_idx]
+                sorted_vidx = rows[sort_idx].astype(np.int32)
                 hash_parts.append(sorted_hashes)
                 vidx_parts.append(sorted_vidx)
                 bounds.append((cursor, cursor + int(rows.size)))
@@ -404,7 +404,7 @@ class TiedNgramEmbedder(nn.Module):
         self,
         token_ids: torch.Tensor,
         mask: torch.Tensor,
-        tier_weights: Sequence[torch.Tensor] | SparseTieredEmbeddingBag,
+        tier_weights: Sequence[torch.Tensor] | TieredEmbeddingBag,
     ) -> torch.Tensor:
         bsz, seq_len = token_ids.shape
         bt = bsz * seq_len
@@ -443,10 +443,6 @@ class TiedNgramEmbedder(nn.Module):
             )
             scale_all = self.idf_norm[sorted_vidx].to(dtype=out_dtype) * ow_all
 
-            is_u8_bag = (
-                isinstance(tier_weights, SparseTieredEmbeddingBag)
-                and tier_weights.is_quantized
-            )
             for k, ((low_k, _high_k), proj) in enumerate(
                 zip(self.tier_ranges, self.tier_projs, strict=True)
             ):
@@ -456,11 +452,11 @@ class TiedNgramEmbedder(nn.Module):
                     continue
                 assert isinstance(proj, nn.Linear)
                 local_ids = sorted_vidx[start_k:end_k] - low_k
-                if is_u8_bag:
-                    assert isinstance(tier_weights, SparseTieredEmbeddingBag)
-                    q_rows = F.embedding(local_ids, tier_weights.tier_qweights[k])
-                    s_rows = tier_weights.tier_scales[k][local_ids]
-                    b_rows = tier_weights.tier_biases[k][local_ids]
+                if isinstance(tier_weights, QuantizedSparseTieredEmbeddingBag):
+                    tier = tier_weights.tiers[k]
+                    q_rows = F.embedding(local_ids, tier.qweight)
+                    s_rows = tier.scales[local_ids]
+                    b_rows = tier.biases[local_ids]
                     raw = (
                         q_rows.float()
                         .mul(s_rows.unsqueeze(-1))
@@ -637,7 +633,7 @@ class SequenceEncoder(nn.Module):
     @torch.no_grad()
     def compute_inference_lookup_table(
         self,
-        embedding_bag: SparseTieredEmbeddingBag,
+        embedding_bag: TieredEmbeddingBag,
         *,
         chunk_size: int = DEFAULT_LOOKUP_TABLE_CHUNK_SIZE,
     ) -> SequenceLookupTable:
@@ -706,7 +702,6 @@ class SequenceEncoder(nn.Module):
         v_buf = torch.empty((chunk_size, self.token_dim), dtype=torch.float32)
         folded_buf = torch.empty((chunk_size, row_width), dtype=torch.float32)
 
-        is_bag_u8 = embedding_bag.is_quantized
         for k, ((low_k, high_k), proj) in enumerate(
             zip(te.tier_ranges, te.tier_projs, strict=True)
         ):
@@ -727,11 +722,12 @@ class SequenceEncoder(nn.Module):
                 n_chunk = c1 - c0
                 g0 = low_k + c0
                 g1 = low_k + c1
-                if is_bag_u8:
+                if isinstance(embedding_bag, QuantizedSparseTieredEmbeddingBag):
+                    tier = embedding_bag.tiers[k]
                     raw = dequantize_rows_asymmetric_u8(
-                        embedding_bag.tier_qweights[k][c0:c1].to(device="cpu"),
-                        embedding_bag.tier_scales[k][c0:c1].to(device="cpu"),
-                        embedding_bag.tier_biases[k][c0:c1].to(device="cpu"),
+                        tier.qweight[c0:c1].to(device="cpu"),
+                        tier.scales[c0:c1].to(device="cpu"),
+                        tier.biases[c0:c1].to(device="cpu"),
                     )
                 else:
                     raw = (
@@ -751,21 +747,19 @@ class SequenceEncoder(nn.Module):
                 biases[dst0:dst1] = bi_chunk.numpy()
 
         return SequenceLookupTable(
-            qtable=np.ascontiguousarray(qtable, dtype=np.uint8),
-            scales=np.ascontiguousarray(scales, dtype=np.float32),
-            biases=np.ascontiguousarray(biases, dtype=np.float32),
-            proj_bias=np.ascontiguousarray(proj_bias.numpy(), dtype=np.float32),
-            oov_row=np.ascontiguousarray(oov_row.numpy(), dtype=np.float32),
-            unigram_vidx=np.ascontiguousarray(
-                te.unigram_vidx.detach().cpu().numpy(), dtype=np.int32
-            ),
+            qtable=qtable,
+            scales=scales,
+            biases=biases,
+            proj_bias=proj_bias.numpy(),
+            oov_row=oov_row.numpy(),
+            unigram_vidx=te.unigram_vidx.detach().cpu().numpy(),
         )
 
     def forward_padded(
         self,
         token_ids: torch.Tensor,
         lengths: torch.Tensor,
-        tier_weights: Sequence[torch.Tensor] | SparseTieredEmbeddingBag,
+        tier_weights: Sequence[torch.Tensor] | TieredEmbeddingBag,
     ) -> torch.Tensor:
         """Exact PyTorch (+ lazy Triton on CUDA) forward returning normalized `[B, 2*D]`."""
         bsz, seq_len = token_ids.shape
@@ -826,7 +820,7 @@ class SequenceEncoder(nn.Module):
         self,
         flat_tokens: NDArray[np.uint32],
         doc_offsets: NDArray[np.int64],
-        embedding_bag: SparseTieredEmbeddingBag,
+        embedding_bag: TieredEmbeddingBag,
         *,
         native_featurizer: NativeFeaturizer | None = None,
     ) -> torch.Tensor:
@@ -842,8 +836,8 @@ class SequenceEncoder(nn.Module):
         ):
             u_np = sequence_encoder_cpu(
                 native_featurizer,
-                np.ascontiguousarray(flat_tokens, dtype=np.uint32),
-                np.ascontiguousarray(doc_offsets, dtype=np.int64),
+                flat_tokens,
+                doc_offsets,
                 table.unigram_vidx,
                 table.qtable,
                 table.scales,

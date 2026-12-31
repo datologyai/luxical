@@ -700,6 +700,7 @@ class SparseToDenseNetwork(nn.Module):
         if self.sequence_encoder is None:
             return []
         return self.sequence_encoder.encoder_parameters()
+
     def _shallow_replace(
         self,
         *,
