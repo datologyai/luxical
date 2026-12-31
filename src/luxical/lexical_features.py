@@ -51,7 +51,7 @@ def flatten_tokenized_documents(
         cursor += int(doc.shape[0])
         offsets[i + 1] = cursor
     flat_tokens = np.concatenate(docs) if cursor > 0 else np.empty(0, dtype=np.uint32)
-    return np.ascontiguousarray(flat_tokens, dtype=np.uint32), offsets
+    return flat_tokens, offsets
 
 
 @dataclass(frozen=True)
@@ -104,9 +104,9 @@ class LexicalFeatureExtractor:
     @cached_property
     def native_featurizer(self) -> NativeFeaturizer:
         return NativeFeaturizer(
-            np.ascontiguousarray(self.ngram_keys, dtype=np.int64),
-            np.ascontiguousarray(self.ngram_values, dtype=np.uint32),
-            np.ascontiguousarray(self.idf_values, dtype=np.float32),
+            self.ngram_keys,
+            self.ngram_values,
+            self.idf_values,
             self.max_ngram_length,
         )
 

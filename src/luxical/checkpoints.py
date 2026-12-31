@@ -111,10 +111,10 @@ def _build_legacy_v1_model(
     return LuxicalEmbeddingModel(
         tokenizer=tokenizer,
         lexical_feature_extractor=LexicalFeatureExtractor(
-            vocabulary_ngrams=np.ascontiguousarray(vocabulary_ngrams, dtype=np.uint32),
-            ngram_keys=np.ascontiguousarray(ngram_keys, dtype=np.int64),
-            ngram_values=np.ascontiguousarray(ngram_values, dtype=np.uint32),
-            idf_values=np.ascontiguousarray(idf_values, dtype=np.float32),
+            vocabulary_ngrams=vocabulary_ngrams,
+            ngram_keys=ngram_keys,
+            ngram_values=ngram_values,
+            idf_values=idf_values,
         ),
         dense_projector=dense,
     )

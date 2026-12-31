@@ -144,9 +144,7 @@ def merge_summaries(
     assert all(s.ngrams.dtype == dtype for s in summaries)
 
     ngrams_u32_list = [_to_u32_ngrams(s.ngrams, dtype) for s in summaries]
-    counts_i64_list = [
-        np.ascontiguousarray(s.approximate_counts, dtype=np.int64) for s in summaries
-    ]
+    counts_i64_list = [s.approximate_counts for s in summaries]
     merged_u32, merged_counts, extra_collisions = merge_ngram_summaries(
         ngrams_u32_list, counts_i64_list, num_top_items
     )
@@ -235,7 +233,7 @@ def space_saving_ngram_summary(
             else np.empty(0, dtype=dtype)
         )
         _validate_u32_range(flat_raw, allow_empty_sentinel=False)
-        flat_tokens = np.ascontiguousarray(flat_raw, dtype=np.uint32)
+        flat_tokens = flat_raw.astype(np.uint32, copy=False)
         native.update_batch(flat_tokens, document_offsets)
 
     ngrams_u32, counts, total_seen, collisions = native.finish()

@@ -219,15 +219,9 @@ def shard_csr(
             ),
         )
 
-    indptr_np = np.ascontiguousarray(
-        tfidf_tensor.crow_indices().to(dtype=torch.long).numpy(), dtype=np.int64
-    )
-    indices_np = np.ascontiguousarray(
-        tfidf_tensor.col_indices().to(dtype=torch.long).numpy(), dtype=np.int64
-    )
-    values_np = np.ascontiguousarray(
-        tfidf_tensor.values().to(dtype=torch.float32).numpy(), dtype=np.float32
-    )
+    indptr_np = tfidf_tensor.crow_indices().to(dtype=torch.long).contiguous().numpy()
+    indices_np = tfidf_tensor.col_indices().to(dtype=torch.long).contiguous().numpy()
+    values_np = tfidf_tensor.values().to(dtype=torch.float32).contiguous().numpy()
     tier_tuples = [(t.vocab_size, t.num_shards) for t in tiers]
     native_out = shard_csr_tiers(indptr_np, indices_np, values_np, tier_tuples)
     return sharded_csr_batch_from_native(
