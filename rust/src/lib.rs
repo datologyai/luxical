@@ -288,12 +288,12 @@ type SpaceSavingFinishPy<'py> = (
 type MergedSummaryPy<'py> = (Bound<'py, PyArray2<u32>>, Bound<'py, PyArray1<i64>>, u64);
 
 #[pyclass(module = "luxical._native")]
-pub struct NativeSpaceSavingSummary {
+pub struct SpaceSavingAccumulator {
     engine: SpaceSavingEngine,
 }
 
 #[pymethods]
-impl NativeSpaceSavingSummary {
+impl SpaceSavingAccumulator {
     #[new]
     #[pyo3(signature = (max_ngram_length, num_top_items, num_shards=1, max_ngrams_per_document=None, random_seed=0))]
     pub fn new(
@@ -407,7 +407,7 @@ fn merge_ngram_summaries<'py>(
 fn _native(_py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<ArrowTokenizer>()?;
     m.add_class::<NativeFeaturizer>()?;
-    m.add_class::<NativeSpaceSavingSummary>()?;
+    m.add_class::<SpaceSavingAccumulator>()?;
     m.add_function(wrap_pyfunction!(hash_ngrams, m)?)?;
     m.add_function(wrap_pyfunction!(shard_csr_tiers, m)?)?;
     m.add_function(wrap_pyfunction!(merge_ngram_summaries, m)?)?;

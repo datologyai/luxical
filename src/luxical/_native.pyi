@@ -64,7 +64,7 @@ class NativeFeaturizer:
         tier_specs: Sequence[TierSpecTuple],
     ) -> ShardedCsrTuple: ...
 
-class NativeSpaceSavingSummary:
+class SpaceSavingAccumulator:
     def __init__(
         self,
         max_ngram_length: int,

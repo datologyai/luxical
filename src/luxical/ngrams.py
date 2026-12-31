@@ -14,7 +14,7 @@ from typing import Any, Generic, TypeVar
 import numpy as np
 from numpy.typing import NDArray
 
-from luxical._native import NativeSpaceSavingSummary, merge_ngram_summaries
+from luxical._native import SpaceSavingAccumulator, merge_ngram_summaries
 from luxical.misc_utils import open_binary_path
 
 T_Token = TypeVar("T_Token", bound=np.integer[Any])
@@ -214,7 +214,7 @@ def space_saving_ngram_summary(
         else int(random_seed) & ((1 << 64) - 1)
     )
 
-    native = NativeSpaceSavingSummary(
+    native = SpaceSavingAccumulator(
         max_ngram_length,
         num_top_items,
         num_shards,
