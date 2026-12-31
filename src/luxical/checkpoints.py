@@ -145,6 +145,9 @@ def model_to_tensor_state_dict(
     projector = model.dense_projector
     is_bag_quantized = projector.is_embedding_bag_quantized
 
+    # Luxical 2.0+ does not target v1 for new models, but v1 serialization is retained so
+    # loaded 1.x models (which require the post-embedding ReLU absent from v4/v5) can still
+    # be fine-tuned, re-saved, or exported to Hugging Face safetensors without losing parity.
     if projector.has_legacy_embedding_relu:
         if model.thermal_layout is not None:
             raise ValueError("Legacy v1 checkpoints do not support thermal_layout.")
