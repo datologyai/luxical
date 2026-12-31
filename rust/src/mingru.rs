@@ -88,9 +88,9 @@ fn fast_tanh_simd<S: Simd>(simd: S, x: S::f32s) -> S::f32s {
     simd.div_f32s(num, den)
 }
 
-fn run_on_pool<R: Send, F: FnOnce() -> R + Send>(num_threads: usize, f: F) -> R {
+fn run_on_pool<R: Send, F: FnOnce() -> R + Send>(num_threads: usize, f: F) -> Result<R, String> {
     if num_threads == 0 {
-        return f();
+        return Ok(f());
     }
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex, OnceLock};
@@ -98,17 +98,23 @@ fn run_on_pool<R: Send, F: FnOnce() -> R + Send>(num_threads: usize, f: F) -> R 
     static POOLS: OnceLock<Mutex<HashMap<usize, Arc<rayon::ThreadPool>>>> = OnceLock::new();
     let pool = {
         let map = POOLS.get_or_init(|| Mutex::new(HashMap::new()));
-        let mut guard = map.lock().expect("rayon pool cache lock poisoned");
-        Arc::clone(guard.entry(num_threads).or_insert_with(|| {
-            Arc::new(
+        let mut guard = map
+            .lock()
+            .map_err(|_| "rayon pool cache lock poisoned".to_string())?;
+        if let Some(existing) = guard.get(&num_threads) {
+            Arc::clone(existing)
+        } else {
+            let built = Arc::new(
                 rayon::ThreadPoolBuilder::new()
                     .num_threads(num_threads)
                     .build()
-                    .expect("failed to build rayon pool"),
-            )
-        }))
+                    .map_err(|err| format!("failed to build rayon pool: {err}"))?,
+            );
+            guard.insert(num_threads, Arc::clone(&built));
+            built
+        }
     };
-    pool.install(f)
+    Ok(pool.install(f))
 }
 
 /// Fused WG1 recurrence + DocQueryPool score dot-product step.
@@ -651,7 +657,7 @@ pub fn mingru_wg1_ragged(
                 run_doc(doc, dst, &mut scratch);
             }
         });
-    });
+    })?;
 
     Ok(out)
 }
