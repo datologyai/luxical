@@ -42,13 +42,13 @@ _INIT_ORDER_WEIGHTS = (1.0, 0.5, 0.5, 0.35, 0.35)
 _ORDER_WEIGHT_DECAY = 0.7
 
 
-def _init_order_weights(max_order: int) -> list[float]:
+def _init_order_weights(max_ngram_order: int) -> list[float]:
     return [
         _INIT_ORDER_WEIGHTS[i]
         if i < len(_INIT_ORDER_WEIGHTS)
         else _INIT_ORDER_WEIGHTS[-1]
         * (_ORDER_WEIGHT_DECAY ** (i - len(_INIT_ORDER_WEIGHTS) + 1))
-        for i in range(max_order)
+        for i in range(max_ngram_order)
     ]
 
 
@@ -267,7 +267,7 @@ class TiedNgramEmbedder(nn.Module):
             "unigram_vidx", torch.from_numpy(unigram_vidx), persistent=False
         )
 
-        # Orders 2..=max_order: packed sorted 64-bit FNV-1a hash slices + exact token table.
+        # Orders 2..=max_ngram_order: packed sorted 64-bit FNV-1a hash slices + exact token table.
         hash_parts: list[NDArray[np.int64]] = []
         vidx_parts: list[NDArray[np.int32]] = []
         bounds: list[tuple[int, int]] = []
@@ -331,7 +331,7 @@ class TiedNgramEmbedder(nn.Module):
         token_ids: torch.Tensor,
         mask: torch.Tensor,
     ) -> torch.Tensor:
-        """Return `[max_order, B, L]` int32 global vocab indices (or `-1`) directly."""
+        """Return `[max_ngram_order, B, L]` int32 global vocab indices (or `-1`) directly."""
         bsz, seq_len = token_ids.shape
         in_vocab = mask & (token_ids >= 0) & (token_ids < self.vocab_size)
         safe_ids = token_ids.clamp(0, self.vocab_size - 1)
@@ -385,7 +385,7 @@ class TiedNgramEmbedder(nn.Module):
         token_ids: torch.Tensor,
         mask: torch.Tensor,
     ) -> list[torch.Tensor]:
-        """Return list of `[B, L]` global vocab indices (or `-1`) for orders `1..max_order`."""
+        """Return list of `[B, L]` global vocab indices (or `-1`) for orders `1..max_ngram_order`."""
         return list(self._lookup_all_orders_tensor(token_ids, mask).unbind(0))
 
     def forward(
@@ -643,7 +643,7 @@ class SequenceEncoder(nn.Module):
                 self.q_doc_proj.weight.detach().to(device="cpu", dtype=torch.float32),
             ],
             dim=0,
-        )  # [5*D + 2, tok_dim]
+        )  # [5*D + 2, token_dim]
         proj_bias = torch.cat(
             [
                 self.proj_fwd.bias.detach().to(device="cpu", dtype=torch.float32),
@@ -791,7 +791,7 @@ class SequenceEncoder(nn.Module):
         w_all = torch.cat(w_parts, dim=0)
         b_all = torch.cat(b_parts, dim=0)
         proj_packed = F.linear(x_proj, w_all, b_all)
-        # Exact x_mean DocQueryPool query fused directly into the bidirectional scan.
+        # Exact mean-token document-query pooling fused directly into the bidirectional scan.
         doc_len = lengths.clamp(min=1).unsqueeze(-1).float()
         x_mean = x.sum(dim=1, dtype=torch.float32) / doc_len
         q_doc = F.normalize(

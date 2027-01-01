@@ -244,14 +244,14 @@ impl VocabTable {
         &self,
         tokens: &[u32],
         max_ngram_length: usize,
-        max_order: usize,
+        max_ngram_order: usize,
         out_vidx: &mut [i32],
     ) {
         let n = tokens.len();
-        let eff_order = if max_order == 0 {
+        let eff_order = if max_ngram_order == 0 {
             max_ngram_length
         } else {
-            max_order.min(max_ngram_length)
+            max_ngram_order.min(max_ngram_length)
         };
         if n == 0 || eff_order < 2 || self.len == 0 {
             out_vidx.fill(-1);
@@ -406,7 +406,7 @@ mod tests {
         // pos 4: (1,2) -> 1, (3,1,2) -> -1
         assert_eq!(out, vec![-1, -1, 1, -1, 2, 3, -1, -1, 1, -1]);
 
-        // Clamped to max_order=2 (bigrams only)
+        // Clamped to max_ngram_order=2 (bigrams only)
         let mut out2 = vec![0i32; tokens.len()];
         table.scan_positional_ngrams_all(&tokens, max_len, 2, &mut out2);
         assert_eq!(out2, vec![-1, 1, 2, -1, 1]);

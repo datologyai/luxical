@@ -2,10 +2,10 @@
 
 Architecture:
 - `_sequence_fused_pool_{fwd,bwd}_kernel`: fuses both directions (grid `(B, 2)`), write-gate
-  `r = sigmoid(r_logit)`, `a = tanh(a_raw)`, and online log-sum-exp `DocQueryPool` into a
+  `r = sigmoid(r_logit)`, `a = tanh(a_raw)`, and online log-sum-exp document-query pooling into a
   single pass over `[B, L, 4*D]` so `h` never round-trips through HBM during inference (`SAVE_H=False`).
   Each CTA holds the full `state_dim` state vector in a single `BLOCK_D` tile (`<= 512`) so the
-  DocQueryPool dot product stays intra-CTA without cross-CTA synchronization; `state_dim > 512`
+  document-query dot product stays intra-CTA without cross-CTA synchronization; `state_dim > 512`
   falls back to sequential PyTorch and is substantially slower on GPU.
 - `_scaled_ln_{fwd,bwd}_kernel`: fuses `x * scale -> LayerNorm` for `TiedNgramEmbedder` with
   4 rows per CTA to amortize launch overhead across large `(B * L, D)` token matrices.

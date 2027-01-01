@@ -188,7 +188,7 @@ fn axpy_simd<S: Simd>(simd: S, h_acc: &mut [f32], h: &[f32], w: f32) {
     }
 }
 
-struct MinGruScratch {
+struct SequenceScratch {
     uni_local: Vec<i32>,
     ho_vidx: Vec<i32>,
     ho_offsets: Vec<u32>,
@@ -213,8 +213,8 @@ struct DocKernel<'a> {
     row_width: usize,
     qtable_rows: usize,
     min_vidx: usize,
-    max_order: usize,
-    scratch: &'a mut MinGruScratch,
+    max_ngram_order: usize,
+    scratch: &'a mut SequenceScratch,
     dst: &'a mut [f32],
 }
 
@@ -231,10 +231,10 @@ impl WithSimd for DocKernel<'_> {
         let q_col_offset = 4 * d + 2;
         let vocab_size_uni = self.unigram_vidx.len();
 
-        let eff_order = if self.max_order == 0 {
+        let eff_order = if self.max_ngram_order == 0 {
             self.max_ngram_length
         } else {
-            self.max_order.min(self.max_ngram_length)
+            self.max_ngram_order.min(self.max_ngram_length)
         };
         let ho_stride = eff_order.saturating_sub(1);
         let use_ho = ho_stride > 0 && self.vocab.is_some();
@@ -299,7 +299,7 @@ impl WithSimd for DocKernel<'_> {
             }
         }
 
-        // Pass 0: exact x_mean DocQueryPool query q_doc = normalize(sum_t W_q x_t) / sqrt(D).
+        // Pass 0: exact mean-token document-query vector q_doc = normalize(sum_t W_q x_t) / sqrt(D).
         // Iterate ho_hits linearly first, then uni_local in reverse so pos=0 stays hot in L2 for Pass 1.
         let q_doc = &mut self.scratch.q_doc;
         q_doc.fill(0.0);
@@ -450,7 +450,7 @@ impl WithSimd for DocKernel<'_> {
                     row_bias_acc,
                 );
 
-                // Online numerically-stable log-sum-exp DocQueryPool accumulation.
+                // Online numerically-stable log-sum-exp document-query pooling accumulation.
                 // Contributions with `score - max_score <= -20` have weight `< 2e-9` (below f32
                 // mantissa precision) so we skip touching `h_acc` on negligible steps.
                 if step == 0 {
@@ -506,7 +506,7 @@ pub fn sequence_encoder_ragged(
     proj_bias: &[f32],
     oov_row: &[f32],
     state_dim: usize,
-    max_order: usize,
+    max_ngram_order: usize,
     max_tokens: Option<usize>,
     num_threads: usize,
 ) -> Result<Vec<f32>, String> {
@@ -565,7 +565,7 @@ pub fn sequence_encoder_ragged(
     let min_vidx = total_vocab - qtable_rows;
     let arch = Arch::new();
 
-    let make_scratch = || MinGruScratch {
+    let make_scratch = || SequenceScratch {
         uni_local: Vec::new(),
         ho_vidx: Vec::new(),
         ho_offsets: Vec::new(),
@@ -576,7 +576,7 @@ pub fn sequence_encoder_ragged(
         h_acc: vec![0.0f32; d],
     };
 
-    let run_doc = |doc: usize, dst: &mut [f32], scratch: &mut MinGruScratch| {
+    let run_doc = |doc: usize, dst: &mut [f32], scratch: &mut SequenceScratch| {
         let raw_start = doc_offsets[doc] as usize;
         let raw_end = doc_offsets[doc + 1] as usize;
         let raw_len = raw_end - raw_start;
@@ -602,7 +602,7 @@ pub fn sequence_encoder_ragged(
             row_width,
             qtable_rows,
             min_vidx,
-            max_order,
+            max_ngram_order,
             scratch,
             dst,
         });
