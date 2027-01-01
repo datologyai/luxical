@@ -13,6 +13,7 @@ import luxical.dataset_abstractions as ds_mod
 from luxical.dataset_abstractions import (
     ManyParquetFileDataset,
     iter_staged_file_tuples,
+    read_parquet_num_rows_obstore,
 )
 
 
@@ -178,6 +179,7 @@ def test_obstore_suffix_footer_read_and_streaming_download(
     assert vals == [1, 2, 3, 4, 5]
 
     # Force the 2-RPC fallback when the initial suffix prefetch is smaller than the footer.
-    monkeypatch.setattr(ds_mod, "DEFAULT_FOOTER_PREFETCH_BYTES", 16)
-    ds_small_prefetch = ManyParquetFileDataset(["s3://fake-bucket/footer.parquet"])
-    assert ds_small_prefetch.row_counts == [5]
+    assert (
+        read_parquet_num_rows_obstore(store, "footer.parquet", footer_prefetch_bytes=16)
+        == 5
+    )

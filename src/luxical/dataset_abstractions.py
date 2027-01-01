@@ -26,9 +26,9 @@ from luxical.misc_utils import open_binary_path
 
 # Optional fast-path backend (`pip install luxical[obstore]`); falls back to fsspec when absent.
 try:
-    import obstore as _obstore
+    import obstore
 except ImportError:
-    _obstore = None
+    obstore = None
 
 logger = logging.getLogger(__name__)
 
@@ -73,30 +73,12 @@ class ManyParquetFileDataset:
             if local is not None:
                 with pq.ParquetFile(local) as pqf:
                     return int(pqf.metadata.num_rows)
-            # Fast path via optional `obstore` extra; falls back to fsspec below.
-            if (resolved := _try_resolve_obstore(path)) is not None:
-                assert _obstore is not None
+            if (
+                obstore is not None
+                and (resolved := _try_resolve_obstore(path)) is not None
+            ):
                 store, key = resolved
-                tail = bytes(
-                    _obstore.get(
-                        store,
-                        key,
-                        options={"range": {"suffix": DEFAULT_FOOTER_PREFETCH_BYTES}},
-                    ).bytes()
-                )
-                if len(tail) < 8 or tail[-4:] != b"PAR1":
-                    raise ValueError(f"Invalid Parquet footer in {key!r}")
-                footer_len = struct.unpack("<I", tail[-8:-4])[0]
-                need = footer_len + 8
-                if len(tail) < need:
-                    tail = bytes(
-                        _obstore.get(
-                            store, key, options={"range": {"suffix": need}}
-                        ).bytes()
-                    )
-                return int(
-                    pq.read_metadata(pa.BufferReader(b"PAR1" + tail[-need:])).num_rows
-                )
+                return read_parquet_num_rows_obstore(store, key)
             with open_binary_path(path, "rb") as f:
                 return int(pq.ParquetFile(f).metadata.num_rows)
 
@@ -298,12 +280,38 @@ def iter_staged_file_tuples(
                     f.cancel()
 
 
+def read_parquet_num_rows_obstore(
+    store: Any,
+    key: str,
+    *,
+    footer_prefetch_bytes: int = DEFAULT_FOOTER_PREFETCH_BYTES,
+) -> int:
+    """Read a Parquet file's row count from an ``obstore`` store via a suffix range GET."""
+    if obstore is None:
+        raise RuntimeError(
+            "obstore is required for read_parquet_num_rows_obstore (`pip install luxical[obstore]`)."
+        )
+    tail = bytes(
+        obstore.get(
+            store, key, options={"range": {"suffix": footer_prefetch_bytes}}
+        ).bytes()
+    )
+    if len(tail) < 8 or tail[-4:] != b"PAR1":
+        raise ValueError(f"Invalid Parquet footer in {key!r}")
+    footer_len = struct.unpack("<I", tail[-8:-4])[0]
+    need = footer_len + 8
+    if len(tail) < need:
+        tail = bytes(
+            obstore.get(store, key, options={"range": {"suffix": need}}).bytes()
+        )
+    return int(pq.read_metadata(pa.BufferReader(b"PAR1" + tail[-need:])).num_rows)
+
+
 def download_file_to_local(src: str, dst: str) -> int:
     """Copy a remote URI to ``dst`` using the optional ``obstore`` fast-path, falling back to ``fsspec``."""
-    if (resolved := _try_resolve_obstore(src)) is not None:
-        assert _obstore is not None
+    if obstore is not None and (resolved := _try_resolve_obstore(src)) is not None:
         store, key = resolved
-        result = _obstore.get(store, key)
+        result = obstore.get(store, key)
         with open(dst, "wb") as dst_file:
             for chunk in result.stream(min_chunk_size=DEFAULT_DOWNLOAD_CHUNK_BYTES):
                 dst_file.write(chunk)
@@ -325,21 +333,21 @@ def _as_local_path(path: str) -> Path | None:
 
 def _try_resolve_obstore(uri: str) -> tuple[Any, str] | None:
     """Return ``(store, key)`` for the optional ``obstore`` fast-path, or ``None`` to fall back to ``fsspec``."""
-    if _obstore is None:
+    if obstore is None:
         return None
     parsed = urlsplit(uri)
     if not parsed.scheme or not parsed.netloc:
         return None
     try:
-        if _obstore.parse_scheme(uri) == "local":
+        if obstore.parse_scheme(uri) == "local":
             return None
-    except (ValueError, _obstore.exceptions.GenericError):
+    except (ValueError, obstore.exceptions.GenericError):
         return None
     bucket_url = f"{parsed.scheme}://{parsed.netloc}"
     with _OBSTORE_CACHE_LOCK:
         store = _OBSTORE_CACHE.get(bucket_url)
         if store is None:
-            store = _obstore.store.from_url(bucket_url)
+            store = obstore.store.from_url(bucket_url)
             _OBSTORE_CACHE[bucket_url] = store
     return store, parsed.path.lstrip("/")
 
