@@ -163,8 +163,8 @@ def test_obstore_suffix_footer_read_and_streaming_download(
     store = obstore.store.from_url(f"file://{tmp_path}")
     monkeypatch.setattr(
         ds_mod,
-        "_resolve_obstore",
-        lambda _uri: (obstore, store, "footer.parquet"),
+        "_try_resolve_obstore",
+        lambda _uri: (store, "footer.parquet"),
     )
 
     # Single-RPC footer read + obstore streaming download end to end.

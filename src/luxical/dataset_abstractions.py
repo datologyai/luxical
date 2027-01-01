@@ -24,6 +24,12 @@ from tqdm import tqdm
 
 from luxical.misc_utils import open_binary_path
 
+# Optional fast-path backend (`pip install luxical[obstore]`); falls back to fsspec when absent.
+try:
+    import obstore as _obstore
+except ImportError:
+    _obstore = None
+
 logger = logging.getLogger(__name__)
 
 DEFAULT_BATCH_SIZE = 4096
@@ -67,11 +73,12 @@ class ManyParquetFileDataset:
             if local is not None:
                 with pq.ParquetFile(local) as pqf:
                     return int(pqf.metadata.num_rows)
-            resolved = _resolve_obstore(path)
-            if resolved is not None:
-                obstore_mod, store, key = resolved
+            # Fast path via optional `obstore` extra; falls back to fsspec below.
+            if (resolved := _try_resolve_obstore(path)) is not None:
+                assert _obstore is not None
+                store, key = resolved
                 tail = bytes(
-                    obstore_mod.get(
+                    _obstore.get(
                         store,
                         key,
                         options={"range": {"suffix": DEFAULT_FOOTER_PREFETCH_BYTES}},
@@ -83,7 +90,7 @@ class ManyParquetFileDataset:
                 need = footer_len + 8
                 if len(tail) < need:
                     tail = bytes(
-                        obstore_mod.get(
+                        _obstore.get(
                             store, key, options={"range": {"suffix": need}}
                         ).bytes()
                     )
@@ -292,11 +299,11 @@ def iter_staged_file_tuples(
 
 
 def download_file_to_local(src: str, dst: str) -> int:
-    """Copy a remote URI to ``dst`` using ``obstore`` when available, falling back to ``fsspec``."""
-    resolved = _resolve_obstore(src)
-    if resolved is not None:
-        obstore_mod, store, key = resolved
-        result = obstore_mod.get(store, key)
+    """Copy a remote URI to ``dst`` using the optional ``obstore`` fast-path, falling back to ``fsspec``."""
+    if (resolved := _try_resolve_obstore(src)) is not None:
+        assert _obstore is not None
+        store, key = resolved
+        result = _obstore.get(store, key)
         with open(dst, "wb") as dst_file:
             for chunk in result.stream(min_chunk_size=DEFAULT_DOWNLOAD_CHUNK_BYTES):
                 dst_file.write(chunk)
@@ -316,26 +323,25 @@ def _as_local_path(path: str) -> Path | None:
     return None
 
 
-def _resolve_obstore(uri: str) -> tuple[Any, Any, str] | None:
+def _try_resolve_obstore(uri: str) -> tuple[Any, str] | None:
+    """Return ``(store, key)`` for the optional ``obstore`` fast-path, or ``None`` to fall back to ``fsspec``."""
+    if _obstore is None:
+        return None
     parsed = urlsplit(uri)
     if not parsed.scheme or not parsed.netloc:
         return None
     try:
-        import obstore
-    except ImportError:
-        return None
-    try:
-        if obstore.parse_scheme(uri) == "local":
+        if _obstore.parse_scheme(uri) == "local":
             return None
-    except (ValueError, obstore.exceptions.GenericError):
+    except (ValueError, _obstore.exceptions.GenericError):
         return None
     bucket_url = f"{parsed.scheme}://{parsed.netloc}"
     with _OBSTORE_CACHE_LOCK:
         store = _OBSTORE_CACHE.get(bucket_url)
         if store is None:
-            store = obstore.store.from_url(bucket_url)
+            store = _obstore.store.from_url(bucket_url)
             _OBSTORE_CACHE[bucket_url] = store
-    return obstore, store, parsed.path.lstrip("/")
+    return store, parsed.path.lstrip("/")
 
 
 def _file_order(n_files: int, shuffle_files_with_seed: int | None) -> list[int]:
