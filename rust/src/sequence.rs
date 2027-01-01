@@ -26,6 +26,22 @@ use crate::simd::{
 };
 use crate::vocab::VocabTable;
 
+const EXP_NEG_CUTOFF: f32 = -20.0;
+const NORM_EPS: f32 = 1e-12;
+const PREFETCH_AHEAD_Q: usize = 4;
+const PREFETCH_AHEAD_SCAN: usize = 3;
+
+#[inline(always)]
+fn resolve_local_row(raw: i32, min_vidx: usize, qtable_rows: usize) -> Option<usize> {
+    if raw >= 0 && (raw as usize) >= min_vidx {
+        let local = (raw as usize) - min_vidx;
+        if local < qtable_rows {
+            return Some(local);
+        }
+    }
+    None
+}
+
 /// Branchless Pade [7/6] tanh accurate to ~2e-6 across R.
 #[inline(always)]
 fn fast_tanh_f32(x: f32) -> f32 {
@@ -41,10 +57,10 @@ fn fast_sigmoid_f32(x: f32) -> f32 {
     0.5 * (1.0 + fast_tanh_f32(0.5 * x))
 }
 
-/// Fast degree-4 polynomial `exp(x)` for `x <= 0` (accurate to `< 1e-3` relative on `[-20, 0]`).
+/// Fast degree-4 polynomial `exp(x)` for `x <= 0` (accurate to `< 1e-3` relative on `[EXP_NEG_CUTOFF, 0]`).
 #[inline(always)]
 fn fast_exp_neg_f32(x: f32) -> f32 {
-    if x <= -20.0 {
+    if x <= EXP_NEG_CUTOFF {
         return 0.0;
     }
     const LOG2_E: f32 = core::f32::consts::LOG2_E;
@@ -265,16 +281,8 @@ impl WithSimd for DocKernel<'_> {
             } else {
                 -1
             };
-            uni_local[pos] = if raw >= 0 && (raw as usize) >= min_vidx {
-                let local = (raw as usize) - min_vidx;
-                if local < qtable_rows {
-                    local as i32
-                } else {
-                    -1
-                }
-            } else {
-                -1
-            };
+            uni_local[pos] =
+                resolve_local_row(raw, min_vidx, qtable_rows).map_or(-1, |local| local as i32);
         }
 
         if use_ho {
@@ -286,11 +294,8 @@ impl WithSimd for DocKernel<'_> {
                 let base_ho = pos * ho_stride;
                 for ord in 0..ho_stride {
                     let raw = self.scratch.ho_vidx[base_ho + ord];
-                    if raw >= 0 && (raw as usize) >= min_vidx {
-                        let local = (raw as usize) - min_vidx;
-                        if local < qtable_rows {
-                            self.scratch.ho_hits.push(local as u32);
-                        }
+                    if let Some(local) = resolve_local_row(raw, min_vidx, qtable_rows) {
+                        self.scratch.ho_hits.push(local as u32);
                     }
                 }
                 self.scratch
@@ -309,8 +314,8 @@ impl WithSimd for DocKernel<'_> {
             let ho_hits = &self.scratch.ho_hits;
             let n_hits = ho_hits.len();
             for i in 0..n_hits {
-                if i + 4 < n_hits {
-                    let next_l = ho_hits[i + 4] as usize;
+                if i + PREFETCH_AHEAD_Q < n_hits {
+                    let next_l = ho_hits[i + PREFETCH_AHEAD_Q] as usize;
                     let off = next_l * row_width + q_col_offset;
                     prefetch_span(self.qtable.as_ptr().wrapping_add(off), d);
                 }
@@ -326,8 +331,8 @@ impl WithSimd for DocKernel<'_> {
             }
         }
         for pos in (0..len).rev() {
-            if pos >= 4 {
-                let next_u = uni_local[pos - 4];
+            if pos >= PREFETCH_AHEAD_Q {
+                let next_u = uni_local[pos - PREFETCH_AHEAD_Q];
                 if next_u >= 0 {
                     let off = (next_u as usize) * row_width + q_col_offset;
                     prefetch_span(self.qtable.as_ptr().wrapping_add(off), d);
@@ -349,7 +354,12 @@ impl WithSimd for DocKernel<'_> {
             }
         }
         add_scalar_simd(simd, q_doc, q_bias_acc);
-        let q_norm = q_doc.iter().map(|&v| v * v).sum::<f32>().sqrt().max(1e-12);
+        let q_norm = q_doc
+            .iter()
+            .map(|&v| v * v)
+            .sum::<f32>()
+            .sqrt()
+            .max(NORM_EPS);
         let inv_q = 1.0 / (q_norm * (d as f32).sqrt());
         for v in q_doc.iter_mut() {
             *v *= inv_q;
@@ -379,13 +389,13 @@ impl WithSimd for DocKernel<'_> {
 
             for step in 0..len {
                 let pos = if dir == 0 { step } else { len - 1 - step };
-                // Prefetch 3 steps ahead along the active scan direction to overlap DRAM gather
+                // Prefetch ahead along the active scan direction to overlap DRAM gather
                 // latency for the next unigram's `2D + 1`-byte directional slice with FMA work.
-                if step + 3 < len {
+                if step + PREFETCH_AHEAD_SCAN < len {
                     let next_pos = if dir == 0 {
-                        step + 3
+                        step + PREFETCH_AHEAD_SCAN
                     } else {
-                        len - 1 - (step + 3)
+                        len - 1 - (step + PREFETCH_AHEAD_SCAN)
                     };
                     let next_u = uni_local[next_pos];
                     if next_u >= 0 {
@@ -464,7 +474,7 @@ impl WithSimd for DocKernel<'_> {
                     max_score = score;
                 } else {
                     let diff = score - max_score;
-                    if diff > -20.0 {
+                    if diff > EXP_NEG_CUTOFF {
                         let w = fast_exp_neg_f32(diff);
                         w_sum += w;
                         axpy_simd(simd, h_acc, h, w);
@@ -472,7 +482,7 @@ impl WithSimd for DocKernel<'_> {
                 }
             }
 
-            let inv_w = 1.0 / w_sum.max(1e-12);
+            let inv_w = 1.0 / w_sum.max(NORM_EPS);
             let out_slice = &mut self.dst[dir * d..(dir + 1) * d];
             for c in 0..d {
                 out_slice[c] = h_acc[c] * inv_w;

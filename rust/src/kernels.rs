@@ -166,31 +166,6 @@ pub fn texts_to_sharded_csr_full(
     return_tokens: bool,
 ) -> Result<(ShardedCsrBuffers, Option<FlatTokens>), String> {
     let n = batch.len();
-    if !return_tokens {
-        let rows: Result<Vec<Vec<(u32, f32)>>, String> = (0..n)
-            .into_par_iter()
-            .map_init(WorkerScratch::new, |scratch, i| {
-                let Some(text) = batch.get(i) else {
-                    return Ok(Vec::new());
-                };
-                tokenizer.encode_into_ids(
-                    text,
-                    add_special_tokens,
-                    &mut scratch.tok_buf,
-                    &mut scratch.token_ids,
-                )?;
-                scratch.counts.clear();
-                vocab.scan_tokens(&scratch.token_ids, max_ngram_length, |idx| {
-                    scratch.counts.increment(idx)
-                });
-                Ok(count_map_to_tfidf_entries(&scratch.counts, idf_values))
-            })
-            .collect();
-
-        let rows = rows?;
-        return Ok((pack_sharded_csr(rows.as_slice(), layout)?, None));
-    }
-
     type DocEntriesAndTokens = (Vec<(u32, f32)>, Vec<u32>);
     let pairs: Result<Vec<DocEntriesAndTokens>, String> = (0..n)
         .into_par_iter()
@@ -209,16 +184,23 @@ pub fn texts_to_sharded_csr_full(
                 scratch.counts.increment(idx)
             });
             let entries = count_map_to_tfidf_entries(&scratch.counts, idf_values);
-            Ok((entries, scratch.token_ids.clone()))
+            // Vec::new() does not allocate when return_tokens is false.
+            let toks = if return_tokens {
+                scratch.token_ids.clone()
+            } else {
+                Vec::new()
+            };
+            Ok((entries, toks))
         })
         .collect();
 
     let pairs = pairs?;
-    let mut rows = Vec::with_capacity(n);
-    let mut total_tokens = 0usize;
-    for (_, toks) in &pairs {
-        total_tokens += toks.len();
+    if !return_tokens {
+        let rows: Vec<Vec<(u32, f32)>> = pairs.into_iter().map(|(entries, _)| entries).collect();
+        return Ok((pack_sharded_csr(rows.as_slice(), layout)?, None));
     }
+    let mut rows = Vec::with_capacity(n);
+    let total_tokens: usize = pairs.iter().map(|(_, toks)| toks.len()).sum();
     let mut flat_tokens = Vec::with_capacity(total_tokens);
     let mut doc_offsets = Vec::with_capacity(n + 1);
     doc_offsets.push(0i64);

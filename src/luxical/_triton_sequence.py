@@ -20,6 +20,8 @@ import torch
 # Max state_dim supported by the single-CTA fused sequence Triton kernel; wider state_dims
 # exceed comfortable per-CTA register budgets and fall back to sequential PyTorch.
 MAX_FUSED_TRITON_STATE_DIM = 512
+MAX_FUSED_TRITON_LN_DIM = 1024
+_MASK_NEG_INF = -1e9
 
 _TRITON_KERNELS: tuple[Any, ...] | None = None
 _TRITON_AVAILABLE: bool | None = None
@@ -412,20 +414,6 @@ def _get_triton_kernels() -> tuple[Any, ...] | None:
     return _TRITON_KERNELS
 
 
-def _cdiv(n: int, d: int) -> int:
-    return (n + d - 1) // d
-
-
-def _select_block_d(d_model: int) -> tuple[int, int]:
-    if d_model <= 64:
-        return 64, 2
-    if d_model <= 128:
-        return 128, 4
-    if d_model <= 256:
-        return 256, 4
-    return MAX_FUSED_TRITON_STATE_DIM, 4
-
-
 def pytorch_signed_linear_scan(
     a: torch.Tensor, b: torch.Tensor, *, reverse: bool = False
 ) -> torch.Tensor:
@@ -491,9 +479,8 @@ class _TritonSequenceScanAndPoolFn(torch.autograd.Function):
             lse = scores
 
         if bsz > 0 and seq_len > 0 and d_model > 0:
-            block_d, _ = _select_block_d(d_model)
+            block_d, fwd_warps = _select_block_d(d_model)
             assert d_model <= block_d
-            fwd_warps = 2 if block_d <= 256 else 4
             grid = (bsz, 2)
             fwd_kernel[grid](
                 ab_c,
@@ -553,8 +540,7 @@ class _TritonSequenceScanAndPoolFn(torch.autograd.Function):
             (2, bsz, d_model), device=q_c.device, dtype=torch.float32
         )
         if bsz > 0 and seq_len > 0 and d_model > 0:
-            block_d, _ = _select_block_d(d_model)
-            bwd_warps = 2 if block_d <= 256 else 4
+            block_d, bwd_warps = _select_block_d(d_model)
             grid = (bsz, 2)
             bwd_kernel[grid](
                 ab_c,
@@ -662,8 +648,8 @@ def triton_sequence_scan_and_pool(
         reverse=True,
     )
     q_col = q_doc.float().unsqueeze(-1)
-    scores_f = torch.bmm(h_f, q_col).squeeze(-1).masked_fill(~mask, -1e9)
-    scores_b = torch.bmm(h_b, q_col).squeeze(-1).masked_fill(~mask, -1e9)
+    scores_f = torch.bmm(h_f, q_col).squeeze(-1).masked_fill(~mask, _MASK_NEG_INF)
+    scores_b = torch.bmm(h_b, q_col).squeeze(-1).masked_fill(~mask, _MASK_NEG_INF)
     w_f = torch.softmax(scores_f, dim=-1).unsqueeze(1)
     w_b = torch.softmax(scores_b, dim=-1).unsqueeze(1)
     non_empty = (lengths > 0).unsqueeze(-1).float()
@@ -771,7 +757,11 @@ def triton_scaled_layernorm(
     eps: float = 1e-5,
 ) -> torch.Tensor:
     """Fused `LayerNorm(x * scale[:, None], weight, bias, eps).to(x.dtype)`."""
-    if x.is_cuda and x.shape[-1] <= 1024 and _get_triton_kernels() is not None:
+    if (
+        x.is_cuda
+        and x.shape[-1] <= MAX_FUSED_TRITON_LN_DIM
+        and _get_triton_kernels() is not None
+    ):
         save_stats = torch.is_grad_enabled() and (
             x.requires_grad
             or scale.requires_grad
@@ -788,3 +778,17 @@ def triton_scaled_layernorm(
         bias,
         eps,
     ).to(dtype=x.dtype)
+
+
+def _cdiv(n: int, d: int) -> int:
+    return (n + d - 1) // d
+
+
+def _select_block_d(d_model: int) -> tuple[int, int]:
+    if d_model <= 64:
+        return 64, 2
+    if d_model <= 128:
+        return 128, 2
+    if d_model <= 256:
+        return 256, 2
+    return MAX_FUSED_TRITON_STATE_DIM, 4

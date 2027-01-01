@@ -24,6 +24,8 @@ if TYPE_CHECKING:
     from luxical._native import NativeFeaturizer, ShardedCsrTuple
     from luxical.sequence import SequenceEncoder
 
+_UNSET = object()
+
 
 @dataclass(frozen=True)
 class EmbeddingTierSpec:
@@ -705,8 +707,7 @@ class SparseToDenseNetwork(nn.Module):
         self,
         *,
         embedding_bag: TieredEmbeddingBag | None = None,
-        sequence_encoder: SequenceEncoder | None = None,
-        replace_sequence_encoder: bool = False,
+        sequence_encoder: SequenceEncoder | None | object = _UNSET,
     ) -> SparseToDenseNetwork:
         clone = object.__new__(SparseToDenseNetwork)
         nn.Module.__init__(clone)
@@ -715,7 +716,7 @@ class SparseToDenseNetwork(nn.Module):
             self.embedding_bag if embedding_bag is None else embedding_bag
         )
         clone.sequence_encoder = (
-            sequence_encoder if replace_sequence_encoder else self.sequence_encoder
+            self.sequence_encoder if sequence_encoder is _UNSET else sequence_encoder  # type: ignore[assignment]
         )
         clone.dense_layers = self.dense_layers
         clone.training = self.training
@@ -735,7 +736,6 @@ class SparseToDenseNetwork(nn.Module):
         clone = self._shallow_replace(
             embedding_bag=embedding_bag,
             sequence_encoder=new_seq,
-            replace_sequence_encoder=True,
         )
         if embedding_bag.is_quantized:
             clone.eval()
@@ -748,7 +748,6 @@ class SparseToDenseNetwork(nn.Module):
         table = self.sequence_encoder.compute_inference_lookup_table(self.embedding_bag)
         clone = self._shallow_replace(
             sequence_encoder=self.sequence_encoder._with_lookup_table(table),
-            replace_sequence_encoder=True,
         )
         clone.eval()
         return clone
@@ -759,7 +758,6 @@ class SparseToDenseNetwork(nn.Module):
             return self._shallow_replace()
         return self._shallow_replace(
             sequence_encoder=self.sequence_encoder._with_lookup_table(None),
-            replace_sequence_encoder=True,
         )
 
     def with_quantized_embedding_bag(self) -> SparseToDenseNetwork:

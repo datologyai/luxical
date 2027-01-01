@@ -37,19 +37,8 @@ _FNV_OFFSET_BASIS_U64 = np.uint64(14_695_981_039_346_656_037)
 _FNV_OFFSET_BASIS_I64 = int(_FNV_OFFSET_BASIS_U64.view(np.int64))
 _FNV_PRIME_U64 = np.uint64(1_099_511_628_211)
 _FNV_PRIME_I64 = 1_099_511_628_211
-_MASK_NEG_INF = -1e9
 _INIT_ORDER_WEIGHTS = (1.0, 0.5, 0.5, 0.35, 0.35)
 _ORDER_WEIGHT_DECAY = 0.7
-
-
-def _init_order_weights(max_ngram_order: int) -> list[float]:
-    return [
-        _INIT_ORDER_WEIGHTS[i]
-        if i < len(_INIT_ORDER_WEIGHTS)
-        else _INIT_ORDER_WEIGHTS[-1]
-        * (_ORDER_WEIGHT_DECAY ** (i - len(_INIT_ORDER_WEIGHTS) + 1))
-        for i in range(max_ngram_order)
-    ]
 
 
 @dataclass(frozen=True)
@@ -107,42 +96,6 @@ def make_multitimescale_gate_bias(
     )
     target_a = torch.pow(2.0, -1.0 / half_lives).clamp(min=1e-4, max=0.999)
     return torch.atanh(target_a)
-
-
-def _pack_ragged_tokens(
-    flat_tokens: NDArray[np.uint32],
-    doc_offsets: NDArray[np.int64],
-    *,
-    max_tokens: int | None,
-    device: torch.device,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Pack ragged `(flat_tokens, doc_offsets)` into prefix-truncated padded `[B, L]` tensors."""
-    num_docs = len(doc_offsets) - 1
-    if num_docs <= 0:
-        return (
-            torch.zeros((0, 0), dtype=torch.int64, device=device),
-            torch.zeros((0,), dtype=torch.int64, device=device),
-        )
-    raw_lengths = np.diff(doc_offsets)
-    capped_lengths = (
-        np.minimum(raw_lengths, max_tokens) if max_tokens is not None else raw_lengths
-    )
-    max_len = int(capped_lengths.max())
-    if max_len == 0:
-        return (
-            torch.zeros((num_docs, 1), dtype=torch.int64, device=device),
-            torch.zeros((num_docs,), dtype=torch.int64, device=device),
-        )
-    padded = np.zeros((num_docs, max_len), dtype=np.int64)
-    for i in range(num_docs):
-        length = int(capped_lengths[i])
-        if length > 0:
-            start = int(doc_offsets[i])
-            padded[i, :length] = flat_tokens[start : start + length]
-    return (
-        torch.from_numpy(padded).to(device=device),
-        torch.from_numpy(capped_lengths).to(device=device),
-    )
 
 
 class TiedNgramEmbedder(nn.Module):
@@ -209,8 +162,15 @@ class TiedNgramEmbedder(nn.Module):
         self.tier_projs = tier_projs
 
         self.oov_emb = nn.Parameter(torch.zeros(token_dim, dtype=torch.float32))
+        init_weights = [
+            _INIT_ORDER_WEIGHTS[i]
+            if i < len(_INIT_ORDER_WEIGHTS)
+            else _INIT_ORDER_WEIGHTS[-1]
+            * (_ORDER_WEIGHT_DECAY ** (i - len(_INIT_ORDER_WEIGHTS) + 1))
+            for i in range(eff_max_order)
+        ]
         self.order_weights = nn.Parameter(
-            torch.tensor(_init_order_weights(eff_max_order), dtype=torch.float32)
+            torch.tensor(init_weights, dtype=torch.float32)
         )
         self.emb_norm = nn.LayerNorm(token_dim)
 
@@ -230,24 +190,6 @@ class TiedNgramEmbedder(nn.Module):
             persistent=False,
         )
 
-        self._ho_order_bounds: tuple[tuple[int, int], ...] = ()
-        self._ho_max_buckets: tuple[int, ...] = ()
-        self._build_lookup_tables(vocab_u32, width)
-
-    def _order_rows(
-        self, vocab_u32: NDArray[np.uint32], width: int, order: int
-    ) -> NDArray[np.intp]:
-        if self.max_ngram_order < order or width < order:
-            return np.empty(0, dtype=np.intp)
-        mask = np.all(vocab_u32[:, :order] < self.vocab_size, axis=1)
-        if width > order:
-            mask &= vocab_u32[:, order] == _EMPTY_NGRAM_TOKEN
-        rows = np.nonzero(mask)[0]
-        if self.min_vidx > 0:
-            rows = rows[rows >= self.min_vidx]
-        return rows
-
-    def _build_lookup_tables(self, vocab_u32: NDArray[np.uint32], width: int) -> None:
         # Order 1 (unigrams): O(1) lookup table [vocab_size] -> global vocab_idx or -1.
         unigram_vidx = np.full(self.vocab_size, -1, dtype=np.int32)
         u_rows = self._order_rows(vocab_u32, width, 1)
@@ -279,7 +221,18 @@ class TiedNgramEmbedder(nn.Module):
                 hash_parts.append(sorted_hashes)
                 vidx_parts.append(sorted_vidx)
                 bounds.append((cursor, cursor + int(rows.size)))
-                max_buckets.append(self._max_hash_run(sorted_hashes))
+
+                # Compute longest duplicate-hash run so GPU probing bounds collision checks.
+                max_run = 1
+                if sorted_hashes.size > 1:
+                    eq = sorted_hashes[1:] == sorted_hashes[:-1]
+                    if np.any(eq):
+                        cur = 1
+                        for same in eq:
+                            cur = cur + 1 if same else 1
+                            if cur > max_run:
+                                max_run = cur
+                max_buckets.append(max_run)
                 cursor += int(rows.size)
             else:
                 bounds.append((cursor, cursor))
@@ -301,26 +254,21 @@ class TiedNgramEmbedder(nn.Module):
         self.register_buffer(
             "vocab_tokens", torch.from_numpy(vocab_tokens), persistent=False
         )
-        self._ho_order_bounds = tuple(bounds)
-        self._ho_max_buckets = tuple(max_buckets)
+        self._ho_order_bounds: tuple[tuple[int, int], ...] = tuple(bounds)
+        self._ho_max_buckets: tuple[int, ...] = tuple(max_buckets)
 
-    @staticmethod
-    def _max_hash_run(sorted_hashes: NDArray[np.int64]) -> int:
-        if sorted_hashes.size <= 1:
-            return 1
-        eq = sorted_hashes[1:] == sorted_hashes[:-1]
-        if not np.any(eq):
-            return 1
-        max_run = 1
-        cur = 1
-        for same in eq:
-            if same:
-                cur += 1
-                if cur > max_run:
-                    max_run = cur
-            else:
-                cur = 1
-        return max_run
+    def _order_rows(
+        self, vocab_u32: NDArray[np.uint32], width: int, order: int
+    ) -> NDArray[np.intp]:
+        if self.max_ngram_order < order or width < order:
+            return np.empty(0, dtype=np.intp)
+        mask = np.all(vocab_u32[:, :order] < self.vocab_size, axis=1)
+        if width > order:
+            mask &= vocab_u32[:, order] == _EMPTY_NGRAM_TOKEN
+        rows = np.nonzero(mask)[0]
+        if self.min_vidx > 0:
+            rows = rows[rows >= self.min_vidx]
+        return rows
 
     def _lookup_all_orders_tensor(
         self,
@@ -388,7 +336,7 @@ class TiedNgramEmbedder(nn.Module):
         self,
         token_ids: torch.Tensor,
         mask: torch.Tensor,
-        tier_weights: Sequence[torch.Tensor] | TieredEmbeddingBag,
+        embedding_bag: TieredEmbeddingBag,
     ) -> torch.Tensor:
         bsz, seq_len = token_ids.shape
         bt = bsz * seq_len
@@ -397,12 +345,13 @@ class TiedNgramEmbedder(nn.Module):
             if token_ids.is_cuda and torch.is_autocast_enabled("cuda")
             else self.emb_norm.weight.dtype
         )
+
+        # 1. Resolve matched n-gram vocab indices across orders 1..=max_ngram_order.
         vidxs = self._lookup_all_orders_tensor(token_ids, mask)
         ow = self.order_weights.to(dtype=out_dtype)
 
-        # Pre-Sum Static LN: gather matched (order, b, t) hits once, sort in int32
-        # so tier partitioning needs 1 small searchsorted transfer instead of K GPU syncs
-        # and embedding gather/backward are L2-coalesced.
+        # 2. Sort matched hits by vocab id so tier partitioning uses one small searchsorted
+        #    transfer (instead of K GPU syncs) and embedding gather/backward are L2-coalesced.
         all_vidx = vidxs.reshape(-1)
         hit_pos = torch.nonzero(all_vidx >= 0, as_tuple=False).squeeze(-1)
 
@@ -415,7 +364,6 @@ class TiedNgramEmbedder(nn.Module):
             sorted_pos = hit_pos[sort_idx]
             sorted_order = torch.div(sorted_pos, bt, rounding_mode="floor")
             sorted_bt = sorted_pos - sorted_order * bt
-
             split_pts = torch.searchsorted(sorted_vidx, self._tier_bounds).tolist()
 
             # Compute order weights once via matmul (avoids 500k-way atomicAdd on [5] in bwd).
@@ -427,6 +375,7 @@ class TiedNgramEmbedder(nn.Module):
             )
             scale_all = self.idf_norm[sorted_vidx].to(dtype=out_dtype) * ow_all
 
+            # 3. Per-tier gather, project to token_dim, apply scaled LayerNorm, and scatter-add.
             for k, ((low_k, _high_k), proj) in enumerate(
                 zip(self.tier_ranges, self.tier_projs, strict=True)
             ):
@@ -436,8 +385,8 @@ class TiedNgramEmbedder(nn.Module):
                     continue
                 assert isinstance(proj, nn.Linear)
                 local_ids = sorted_vidx[start_k:end_k] - low_k
-                if isinstance(tier_weights, QuantizedSparseTieredEmbeddingBag):
-                    tier = tier_weights.tiers[k]
+                if isinstance(embedding_bag, QuantizedSparseTieredEmbeddingBag):
+                    tier = embedding_bag.tiers[k]
                     q_rows = F.embedding(local_ids, tier.qweight)
                     s_rows = tier.scales[local_ids]
                     b_rows = tier.biases[local_ids]
@@ -446,11 +395,9 @@ class TiedNgramEmbedder(nn.Module):
                         .mul(s_rows.unsqueeze(-1))
                         .add(b_rows.unsqueeze(-1))
                     )
-                elif isinstance(tier_weights, Sequence):
-                    raw = F.embedding(local_ids, tier_weights[k])
                 else:
                     raw = F.embedding(
-                        local_ids, tier_weights.tier_layers_logical()[k].T
+                        local_ids, embedding_bag.tier_layers_logical()[k].T
                     )
                 projected = proj(raw.to(dtype=out_dtype)).to(dtype=out_dtype)
                 tier_ln = triton_scaled_layernorm(
@@ -462,6 +409,7 @@ class TiedNgramEmbedder(nn.Module):
                 )
                 x_flat.index_add_(0, sorted_bt[start_k:end_k], tier_ln)
 
+        # 4. Add normalized OOV embedding at valid positions with no unigram hit.
         oov_pos = torch.nonzero(
             (mask & (vidxs[0] < 0)).reshape(-1), as_tuple=False
         ).squeeze(-1)
@@ -626,36 +574,33 @@ class SequenceEncoder(nn.Module):
         min_vidx = te.min_vidx
         kept_rows = total_vocab - min_vidx
 
+        # 1. Pack directional scan + write-gate + document-query projections on CPU fp32.
         w_all = torch.cat(
             [
-                self.proj_fwd.weight.detach().to(device="cpu", dtype=torch.float32),
-                self.write_gate_fwd.weight.detach().to(
-                    device="cpu", dtype=torch.float32
-                ),
-                self.proj_bwd.weight.detach().to(device="cpu", dtype=torch.float32),
-                self.write_gate_bwd.weight.detach().to(
-                    device="cpu", dtype=torch.float32
-                ),
-                self.q_doc_proj.weight.detach().to(device="cpu", dtype=torch.float32),
+                _cpu_f32(self.proj_fwd.weight),
+                _cpu_f32(self.write_gate_fwd.weight),
+                _cpu_f32(self.proj_bwd.weight),
+                _cpu_f32(self.write_gate_bwd.weight),
+                _cpu_f32(self.q_doc_proj.weight),
             ],
             dim=0,
         )  # [5*D + 2, token_dim]
         proj_bias = torch.cat(
             [
-                self.proj_fwd.bias.detach().to(device="cpu", dtype=torch.float32),
-                self.write_gate_fwd.bias.detach().to(device="cpu", dtype=torch.float32),
-                self.proj_bwd.bias.detach().to(device="cpu", dtype=torch.float32),
-                self.write_gate_bwd.bias.detach().to(device="cpu", dtype=torch.float32),
+                _cpu_f32(self.proj_fwd.bias),
+                _cpu_f32(self.write_gate_fwd.bias),
+                _cpu_f32(self.proj_bwd.bias),
+                _cpu_f32(self.write_gate_bwd.bias),
             ],
             dim=0,
         )  # [4*D + 2]
 
-        ln_w = te.emb_norm.weight.detach().to(device="cpu", dtype=torch.float32)
-        ln_b = te.emb_norm.bias.detach().to(device="cpu", dtype=torch.float32)
+        # 2. Precompute the folded OOV row [5*D + 2].
+        ln_w = _cpu_f32(te.emb_norm.weight)
+        ln_b = _cpu_f32(te.emb_norm.bias)
         ln_eps = float(te.emb_norm.eps)
-
         oov_ln = F.layer_norm(
-            te.oov_emb.detach().to(device="cpu", dtype=torch.float32).unsqueeze(0),
+            _cpu_f32(te.oov_emb).unsqueeze(0),
             (self.token_dim,),
             ln_w,
             ln_b,
@@ -663,17 +608,17 @@ class SequenceEncoder(nn.Module):
         )
         oov_row = F.linear(oov_ln, w_all).squeeze(0)  # [5*D + 2]
 
+        # 3. Compute per-vocab-row IDF * order_weight scale factors.
         orders = te.ngram_orders.detach().cpu().numpy()
-        order_w = (
-            te.order_weights.detach().to(device="cpu", dtype=torch.float32).numpy()
-        )
-        idf_norm = te.idf_norm.detach().to(device="cpu", dtype=torch.float32).numpy()
+        order_w = _cpu_f32(te.order_weights).numpy()
+        idf_norm = _cpu_f32(te.idf_norm).numpy()
         row_scale_np = np.zeros(total_vocab, dtype=np.float32)
         for order_idx in range(1, te.max_ngram_order + 1):
             row_scale_np[orders == order_idx] = order_w[order_idx - 1]
         row_scale_np *= idf_norm
         row_scale = torch.from_numpy(row_scale_np)
 
+        # 4. Fold each tier chunk through proj -> scale -> LayerNorm -> w_all and quantize to u8.
         w_all_t = w_all.t().contiguous()
         qtable = np.empty((kept_rows, row_width), dtype=np.uint8)
         scales = np.empty(kept_rows, dtype=np.float32)
@@ -690,12 +635,7 @@ class SequenceEncoder(nn.Module):
             g_start = max(low_k, min_vidx)
             if g_start >= high_k:
                 continue
-            proj_w_t = (
-                proj.weight.detach()
-                .to(device="cpu", dtype=torch.float32)
-                .t()
-                .contiguous()
-            )
+            proj_w_t = _cpu_f32(proj.weight).t().contiguous()
             local_start = g_start - low_k
             local_end = high_k - low_k
             for c0 in range(local_start, local_end, chunk_size):
@@ -711,12 +651,7 @@ class SequenceEncoder(nn.Module):
                         tier.biases[c0:c1].to(device="cpu"),
                     )
                 else:
-                    raw = (
-                        embedding_bag.tier_layers_logical()[k]
-                        .T[c0:c1]
-                        .detach()
-                        .to(device="cpu", dtype=torch.float32)
-                    )
+                    raw = _cpu_f32(embedding_bag.tier_layers_logical()[k].T[c0:c1])
                 v = torch.mm(raw, proj_w_t, out=v_buf[:n_chunk])
                 v.mul_(row_scale[g0:g1].unsqueeze(1))
                 v_ln = F.layer_norm(v, (self.token_dim,), ln_w, ln_b, eps=ln_eps)
@@ -741,7 +676,7 @@ class SequenceEncoder(nn.Module):
         self,
         token_ids: torch.Tensor,
         lengths: torch.Tensor,
-        tier_weights: Sequence[torch.Tensor] | TieredEmbeddingBag,
+        embedding_bag: TieredEmbeddingBag,
     ) -> torch.Tensor:
         """Exact PyTorch (+ lazy Triton on CUDA) forward returning normalized `[B, 2*D]`."""
         bsz, seq_len = token_ids.shape
@@ -757,7 +692,7 @@ class SequenceEncoder(nn.Module):
         mask = positions < lengths.unsqueeze(1)
 
         # TiedNgramEmbedder guarantees padded (~mask) positions are exact zeros.
-        x = self.tied_embedder(token_ids, mask, tier_weights)
+        x = self.tied_embedder(token_ids, mask, embedding_bag)
         x_proj = (
             x
             if (x.is_cuda and torch.is_autocast_enabled("cuda"))
@@ -834,10 +769,33 @@ class SequenceEncoder(nn.Module):
             )
             return self._normalize_output(torch.from_numpy(u_np))
 
-        token_ids, lengths = _pack_ragged_tokens(
-            flat_tokens,
-            doc_offsets,
-            max_tokens=self.max_tokens,
-            device=device,
-        )
+        # Pack ragged CPU tokens into prefix-truncated [B, L] tensors for PyTorch/GPU forward.
+        num_docs = len(doc_offsets) - 1
+        if num_docs <= 0:
+            token_ids = torch.zeros((0, 0), dtype=torch.int64, device=device)
+            lengths = torch.zeros((0,), dtype=torch.int64, device=device)
+        else:
+            raw_lengths = np.diff(doc_offsets)
+            capped_lengths = (
+                np.minimum(raw_lengths, self.max_tokens)
+                if self.max_tokens is not None
+                else raw_lengths
+            )
+            max_len = int(capped_lengths.max())
+            if max_len == 0:
+                token_ids = torch.zeros((num_docs, 1), dtype=torch.int64, device=device)
+                lengths = torch.zeros((num_docs,), dtype=torch.int64, device=device)
+            else:
+                padded = np.zeros((num_docs, max_len), dtype=np.int64)
+                for i in range(num_docs):
+                    length = int(capped_lengths[i])
+                    if length > 0:
+                        start = int(doc_offsets[i])
+                        padded[i, :length] = flat_tokens[start : start + length]
+                token_ids = torch.from_numpy(padded).to(device=device)
+                lengths = torch.from_numpy(capped_lengths).to(device=device)
         return self.forward_padded(token_ids, lengths, embedding_bag)
+
+
+def _cpu_f32(tensor: torch.Tensor) -> torch.Tensor:
+    return tensor.detach().to(device="cpu", dtype=torch.float32)

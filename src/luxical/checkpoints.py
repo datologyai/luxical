@@ -210,136 +210,6 @@ def model_to_tensor_state_dict(
     return state_dict
 
 
-def _put_sequence_encoder_state(
-    put: Callable[[str, torch.Tensor], None],
-    sequence_encoder: SequenceEncoder,
-) -> None:
-    te = sequence_encoder.tied_embedder
-    cfg = sequence_encoder.config
-    put(
-        SEQ_CONFIG_KEY,
-        torch.tensor(
-            [
-                cfg.token_dim,
-                cfg.state_dim,
-                te.max_ngram_order,
-                0 if cfg.max_tokens is None else cfg.max_tokens,
-                cfg.max_vocab_size,
-                sequence_encoder.vocab_size,
-            ],
-            dtype=torch.int64,
-        ),
-    )
-    for t, proj in enumerate(te.tier_projs):
-        assert isinstance(proj, torch.nn.Linear)
-        put(f"{SEQ_TIER_PROJ_PREFIX}_{t}", _cpu_copy(proj.weight, torch.float32))
-    put("seq_order_weights", _cpu_copy(te.order_weights, torch.float32))
-    put("seq_oov_emb", _cpu_copy(te.oov_emb, torch.float32))
-    put("seq_emb_norm_weight", _cpu_copy(te.emb_norm.weight, torch.float32))
-    put("seq_emb_norm_bias", _cpu_copy(te.emb_norm.bias, torch.float32))
-    put(
-        "seq_proj_fwd_weight",
-        _cpu_copy(sequence_encoder.proj_fwd.weight, torch.float32),
-    )
-    put("seq_proj_fwd_bias", _cpu_copy(sequence_encoder.proj_fwd.bias, torch.float32))
-    put(
-        "seq_proj_bwd_weight",
-        _cpu_copy(sequence_encoder.proj_bwd.weight, torch.float32),
-    )
-    put("seq_proj_bwd_bias", _cpu_copy(sequence_encoder.proj_bwd.bias, torch.float32))
-    put(
-        "seq_write_gate_fwd_weight",
-        _cpu_copy(sequence_encoder.write_gate_fwd.weight, torch.float32),
-    )
-    put(
-        "seq_write_gate_fwd_bias",
-        _cpu_copy(sequence_encoder.write_gate_fwd.bias, torch.float32),
-    )
-    put(
-        "seq_write_gate_bwd_weight",
-        _cpu_copy(sequence_encoder.write_gate_bwd.weight, torch.float32),
-    )
-    put(
-        "seq_write_gate_bwd_bias",
-        _cpu_copy(sequence_encoder.write_gate_bwd.bias, torch.float32),
-    )
-    put(
-        "seq_q_doc_proj_weight",
-        _cpu_copy(sequence_encoder.q_doc_proj.weight, torch.float32),
-    )
-    put("seq_norm_weight", _cpu_copy(sequence_encoder.seq_norm.weight, torch.float32))
-    put("seq_norm_bias", _cpu_copy(sequence_encoder.seq_norm.bias, torch.float32))
-    put("seq_scale", _cpu_copy(sequence_encoder.seq_scale, torch.float32))
-
-
-def _load_sequence_encoder_state(
-    state_dict: Mapping[str, torch.Tensor],
-    *,
-    vocabulary_ngrams: NDArray[np.uint32],
-    idf_values: NDArray[np.float32],
-    tier_specs: Sequence[EmbeddingTierSpec],
-) -> SequenceEncoder:
-    cfg_tensor = _cpu_tensor(state_dict, SEQ_CONFIG_KEY)
-    if cfg_tensor.ndim != 1 or cfg_tensor.numel() != 6:
-        raise ValueError(
-            f"Checkpoint {SEQ_CONFIG_KEY} must be a 1D tensor of length 6, got {tuple(cfg_tensor.shape)}."
-        )
-    (
-        token_dim,
-        state_dim,
-        max_ngram_order,
-        max_tokens_raw,
-        max_vocab_size,
-        vocab_size_uni,
-    ) = (int(x) for x in cfg_tensor.tolist())
-    encoder_config = SequenceEncoderConfig(
-        token_dim=token_dim,
-        state_dim=state_dim,
-        max_ngram_order=max_ngram_order,
-        max_tokens=None if max_tokens_raw == 0 else max_tokens_raw,
-        max_vocab_size=max_vocab_size,
-    )
-    encoder = SequenceEncoder(
-        config=encoder_config,
-        vocab_size=vocab_size_uni,
-        vocabulary_ngrams=vocabulary_ngrams,
-        idf_values=idf_values,
-        tier_specs=tier_specs,
-    )
-    te = encoder.tied_embedder
-    with torch.no_grad():
-        for t, proj in enumerate(te.tier_projs):
-            assert isinstance(proj, torch.nn.Linear)
-            proj.weight.copy_(_layer_tensor(state_dict, f"{SEQ_TIER_PROJ_PREFIX}_{t}"))
-        te.order_weights.copy_(_layer_tensor(state_dict, "seq_order_weights"))
-        te.oov_emb.copy_(_layer_tensor(state_dict, "seq_oov_emb"))
-        te.emb_norm.weight.copy_(_layer_tensor(state_dict, "seq_emb_norm_weight"))
-        te.emb_norm.bias.copy_(_layer_tensor(state_dict, "seq_emb_norm_bias"))
-        encoder.proj_fwd.weight.copy_(_layer_tensor(state_dict, "seq_proj_fwd_weight"))
-        encoder.proj_fwd.bias.copy_(_layer_tensor(state_dict, "seq_proj_fwd_bias"))
-        encoder.proj_bwd.weight.copy_(_layer_tensor(state_dict, "seq_proj_bwd_weight"))
-        encoder.proj_bwd.bias.copy_(_layer_tensor(state_dict, "seq_proj_bwd_bias"))
-        encoder.write_gate_fwd.weight.copy_(
-            _layer_tensor(state_dict, "seq_write_gate_fwd_weight")
-        )
-        encoder.write_gate_fwd.bias.copy_(
-            _layer_tensor(state_dict, "seq_write_gate_fwd_bias")
-        )
-        encoder.write_gate_bwd.weight.copy_(
-            _layer_tensor(state_dict, "seq_write_gate_bwd_weight")
-        )
-        encoder.write_gate_bwd.bias.copy_(
-            _layer_tensor(state_dict, "seq_write_gate_bwd_bias")
-        )
-        encoder.q_doc_proj.weight.copy_(
-            _layer_tensor(state_dict, "seq_q_doc_proj_weight")
-        )
-        encoder.seq_norm.weight.copy_(_layer_tensor(state_dict, "seq_norm_weight"))
-        encoder.seq_norm.bias.copy_(_layer_tensor(state_dict, "seq_norm_bias"))
-        encoder.seq_scale.copy_(_layer_tensor(state_dict, "seq_scale"))
-    return encoder
-
-
 def model_from_weight_state_dict(
     tokenizer: ArrowTokenizer,
     state_dict: Mapping[str, torch.Tensor],
@@ -649,3 +519,98 @@ def _dense_layers_as_numpy(network: SparseToDenseNetwork) -> list[NDArray[np.flo
         .numpy()
         for layer in logical_layers
     ]
+
+
+def _sequence_encoder_named_tensors(
+    encoder: SequenceEncoder,
+) -> list[tuple[str, torch.Tensor]]:
+    te = encoder.tied_embedder
+    pairs: list[tuple[str, torch.Tensor]] = []
+    for t, proj in enumerate(te.tier_projs):
+        assert isinstance(proj, torch.nn.Linear)
+        pairs.append((f"{SEQ_TIER_PROJ_PREFIX}_{t}", proj.weight))
+    pairs.extend(
+        [
+            ("seq_order_weights", te.order_weights),
+            ("seq_oov_emb", te.oov_emb),
+            ("seq_emb_norm_weight", te.emb_norm.weight),
+            ("seq_emb_norm_bias", te.emb_norm.bias),
+            ("seq_proj_fwd_weight", encoder.proj_fwd.weight),
+            ("seq_proj_fwd_bias", encoder.proj_fwd.bias),
+            ("seq_proj_bwd_weight", encoder.proj_bwd.weight),
+            ("seq_proj_bwd_bias", encoder.proj_bwd.bias),
+            ("seq_write_gate_fwd_weight", encoder.write_gate_fwd.weight),
+            ("seq_write_gate_fwd_bias", encoder.write_gate_fwd.bias),
+            ("seq_write_gate_bwd_weight", encoder.write_gate_bwd.weight),
+            ("seq_write_gate_bwd_bias", encoder.write_gate_bwd.bias),
+            ("seq_q_doc_proj_weight", encoder.q_doc_proj.weight),
+            ("seq_norm_weight", encoder.seq_norm.weight),
+            ("seq_norm_bias", encoder.seq_norm.bias),
+            ("seq_scale", encoder.seq_scale),
+        ]
+    )
+    return pairs
+
+
+def _put_sequence_encoder_state(
+    put: Callable[[str, torch.Tensor], None],
+    sequence_encoder: SequenceEncoder,
+) -> None:
+    te = sequence_encoder.tied_embedder
+    cfg = sequence_encoder.config
+    put(
+        SEQ_CONFIG_KEY,
+        torch.tensor(
+            [
+                cfg.token_dim,
+                cfg.state_dim,
+                te.max_ngram_order,
+                0 if cfg.max_tokens is None else cfg.max_tokens,
+                cfg.max_vocab_size,
+                sequence_encoder.vocab_size,
+            ],
+            dtype=torch.int64,
+        ),
+    )
+    for key, tensor in _sequence_encoder_named_tensors(sequence_encoder):
+        put(key, _cpu_copy(tensor, torch.float32))
+
+
+def _load_sequence_encoder_state(
+    state_dict: Mapping[str, torch.Tensor],
+    *,
+    vocabulary_ngrams: NDArray[np.uint32],
+    idf_values: NDArray[np.float32],
+    tier_specs: Sequence[EmbeddingTierSpec],
+) -> SequenceEncoder:
+    cfg_tensor = _cpu_tensor(state_dict, SEQ_CONFIG_KEY)
+    if cfg_tensor.ndim != 1 or cfg_tensor.numel() != 6:
+        raise ValueError(
+            f"Checkpoint {SEQ_CONFIG_KEY} must be a 1D tensor of length 6, got {tuple(cfg_tensor.shape)}."
+        )
+    (
+        token_dim,
+        state_dim,
+        max_ngram_order,
+        max_tokens_raw,
+        max_vocab_size,
+        vocab_size_uni,
+    ) = (int(x) for x in cfg_tensor.tolist())
+    encoder_config = SequenceEncoderConfig(
+        token_dim=token_dim,
+        state_dim=state_dim,
+        max_ngram_order=max_ngram_order,
+        max_tokens=None if max_tokens_raw == 0 else max_tokens_raw,
+        max_vocab_size=max_vocab_size,
+    )
+    encoder = SequenceEncoder(
+        config=encoder_config,
+        vocab_size=vocab_size_uni,
+        vocabulary_ngrams=vocabulary_ngrams,
+        idf_values=idf_values,
+        tier_specs=tier_specs,
+    )
+    with torch.no_grad():
+        for key, tensor in _sequence_encoder_named_tensors(encoder):
+            tensor.copy_(_layer_tensor(state_dict, key))
+    return encoder

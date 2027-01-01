@@ -132,20 +132,6 @@ def select_vocabulary_from_ngram_summary(
     return kept_ngrams, kept_counts
 
 
-def _tokenizer_vocab_size(tokenizer: ArrowTokenizer) -> int:
-    tok_data = json.loads(tokenizer.to_str())
-    tok_vocab = tok_data.get("model", {}).get("vocab", {})
-    max_id = -1
-    if isinstance(tok_vocab, dict) and tok_vocab:
-        max_id = max(int(v) for v in tok_vocab.values())
-    elif isinstance(tok_vocab, list) and tok_vocab:
-        max_id = len(tok_vocab) - 1
-    for added in tok_data.get("added_tokens", []):
-        if isinstance(added, dict) and isinstance(added.get("id"), int):
-            max_id = max(max_id, int(added["id"]))
-    return max(1, max_id + 1)
-
-
 def initialize_dense_network(
     *,
     input_dim: int,
@@ -284,9 +270,22 @@ def build_model_from_ngram_summary(
                     kept_ngrams.shape[0], embedding_dim, num_embedding_shards
                 ),
             )
+        # Infer tokenizer vocabulary upper bound (max token id + 1) for unigram table sizing.
+        tok_data = json.loads(tokenizer.to_str())
+        tok_vocab = tok_data.get("model", {}).get("vocab", {})
+        max_id = -1
+        if isinstance(tok_vocab, dict) and tok_vocab:
+            max_id = max(int(v) for v in tok_vocab.values())
+        elif isinstance(tok_vocab, list) and tok_vocab:
+            max_id = len(tok_vocab) - 1
+        for added in tok_data.get("added_tokens", []):
+            if isinstance(added, dict) and isinstance(added.get("id"), int):
+                max_id = max(max_id, int(added["id"]))
+        tok_vocab_size = max(1, max_id + 1)
+
         sequence_encoder = SequenceEncoder(
             config=sequence_encoder_config,
-            vocab_size=_tokenizer_vocab_size(tokenizer),
+            vocab_size=tok_vocab_size,
             vocabulary_ngrams=lexical_features.vocabulary_ngrams,
             idf_values=lexical_features.idf_values,
             tier_specs=resolved_tiers,
