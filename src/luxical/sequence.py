@@ -247,16 +247,6 @@ class TiedNgramEmbedder(nn.Module):
             rows = rows[rows >= self.min_vidx]
         return rows
 
-    @staticmethod
-    def _fnv1a_hash_order_np(
-        vocab_u32: NDArray[np.uint32], rows: NDArray[np.intp], order: int
-    ) -> NDArray[np.int64]:
-        h = np.full(rows.shape[0], _FNV_OFFSET_BASIS_U64, dtype=np.uint64)
-        with np.errstate(over="ignore"):
-            for col in range(order):
-                h = (h ^ vocab_u32[rows, col].astype(np.uint64)) * _FNV_PRIME_U64
-        return h.view(np.int64)
-
     def _build_lookup_tables(self, vocab_u32: NDArray[np.uint32], width: int) -> None:
         # Order 1 (unigrams): O(1) lookup table [vocab_size] -> global vocab_idx or -1.
         unigram_vidx = np.full(self.vocab_size, -1, dtype=np.int32)
@@ -267,7 +257,7 @@ class TiedNgramEmbedder(nn.Module):
             "unigram_vidx", torch.from_numpy(unigram_vidx), persistent=False
         )
 
-        # Orders 2..=max_ngram_order: packed sorted 64-bit FNV-1a hash slices + exact token table.
+        # Orders 2..=max_ngram_order: packed sorted 64-bit token-wise FNV-1a hash slices + exact token table.
         hash_parts: list[NDArray[np.int64]] = []
         vidx_parts: list[NDArray[np.int32]] = []
         bounds: list[tuple[int, int]] = []
@@ -276,7 +266,13 @@ class TiedNgramEmbedder(nn.Module):
         for order in range(2, self.max_ngram_order + 1):
             rows = self._order_rows(vocab_u32, width, order)
             if rows.size > 0:
-                raw_hashes = self._fnv1a_hash_order_np(vocab_u32, rows, order)
+                h = np.full(rows.shape[0], _FNV_OFFSET_BASIS_U64, dtype=np.uint64)
+                with np.errstate(over="ignore"):
+                    for col in range(order):
+                        h = (
+                            h ^ vocab_u32[rows, col].astype(np.uint64)
+                        ) * _FNV_PRIME_U64
+                raw_hashes = h.view(np.int64)
                 sort_idx = np.argsort(raw_hashes)
                 sorted_hashes = raw_hashes[sort_idx]
                 sorted_vidx = rows[sort_idx].astype(np.int32)
@@ -348,7 +344,7 @@ class TiedNgramEmbedder(nn.Module):
 
         safe_i32 = safe_ids.to(torch.int32)
         safe_i64 = safe_ids.to(torch.int64)
-        # Incremental 64-bit FNV-1a in two's-complement int64 matches Rust/NumPy uint64 bit-for-bit.
+        # Incremental token-wise 64-bit FNV-1a in two's-complement int64 matches NumPy uint64 bit-for-bit.
         h = (safe_i64 ^ _FNV_OFFSET_BASIS_I64) * _FNV_PRIME_I64
         valid = in_vocab
         for order in range(2, self.max_ngram_order + 1):
