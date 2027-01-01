@@ -28,7 +28,7 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_BATCH_SIZE = 4096
 DEFAULT_METADATA_WORKERS = 16
-DEFAULT_PREFETCH_SHARDS = 1
+DEFAULT_PREFETCH_FILES = 1
 DEFAULT_DOWNLOAD_CHUNK_BYTES = 8 * 1024 * 1024
 DEFAULT_FOOTER_PREFETCH_BYTES = 64 * 1024
 
@@ -37,7 +37,7 @@ _OBSTORE_CACHE: dict[str, Any] = {}
 
 
 class ManyParquetFileDataset:
-    """A collection of Parquet shards with overlapped staging and streaming reads."""
+    """A collection of Parquet files with overlapped staging and streaming reads."""
 
     def __init__(
         self,
@@ -57,7 +57,7 @@ class ManyParquetFileDataset:
         )
         self._log_id = hashlib.sha256(str(self.pq_paths).encode()).hexdigest()[:4]
 
-        # Count rows per shard from Parquet footers in parallel. For object-store URIs
+        # Count rows per file from Parquet footers in parallel. For object-store URIs
         # with obstore installed, a single suffix range GET fetches the footer in 1 RPC
         # (falling back to a second range GET only if the footer exceeds 64 KiB).
         logger.info(f"Initializing dataset {self._log_id} from {self.pq_paths[0]}, ...")
@@ -116,9 +116,9 @@ class ManyParquetFileDataset:
         self,
         *,
         shuffle_files_with_seed: int | None = None,
-        prefetch: int = DEFAULT_PREFETCH_SHARDS,
+        prefetch: int = DEFAULT_PREFETCH_FILES,
     ) -> Iterator[tuple[str, Path]]:
-        """Yield ``(source_path, local_path)`` with bounded background staging for remote shards."""
+        """Yield ``(source_path, local_path)`` with bounded background staging for remote files."""
         order = _file_order(len(self.pq_paths), shuffle_files_with_seed)
         for idx, (local_path,) in zip(
             order,
@@ -138,9 +138,9 @@ class ManyParquetFileDataset:
         shuffle_files_with_seed: int | None = None,
         *,
         columns: Sequence[str] | None = None,
-        prefetch: int = DEFAULT_PREFETCH_SHARDS,
+        prefetch: int = DEFAULT_PREFETCH_FILES,
     ) -> Iterator[pa.RecordBatch]:
-        """Stream Arrow ``RecordBatch``es across all shards with overlapped staging."""
+        """Stream Arrow ``RecordBatch``es across all files with overlapped staging."""
         if shuffle_files_with_seed is not None:
             logger.info(
                 f"Dataset {self._log_id} shuffling {len(self.pq_paths)} files with seed {shuffle_files_with_seed}."
@@ -173,15 +173,15 @@ class ManyParquetFileDataset:
 def iter_staged_file_tuples(
     *datasets: ManyParquetFileDataset,
     shuffle_files_with_seed: int | None = None,
-    prefetch: int = DEFAULT_PREFETCH_SHARDS,
+    prefetch: int = DEFAULT_PREFETCH_FILES,
     require_matching_row_counts: bool = True,
 ) -> Iterator[tuple[Path, ...]]:
     """Yield aligned local ``Path`` tuples across one or more datasets with concurrent staging.
 
-    Local files are yielded in place without copying. Remote shards are downloaded
+    Local files are yielded in place without copying. Remote files are downloaded
     in parallel up to ``prefetch`` tuples ahead into a temporary directory, and each
     staged tuple is deleted as soon as the caller advances (or exits early), keeping
-    disk usage bounded to at most ``prefetch + 1`` shard tuples.
+    disk usage bounded to at most ``prefetch + 1`` file tuples.
     """
     if not datasets:
         raise ValueError("iter_staged_file_tuples requires at least one dataset.")
@@ -193,14 +193,14 @@ def iter_staged_file_tuples(
     for ds in datasets[1:]:
         if len(ds.pq_paths) != n_files:
             raise ValueError(
-                f"Datasets must have the same number of shards: {n_files} vs {len(ds.pq_paths)}"
+                f"Datasets must have the same number of files: {n_files} vs {len(ds.pq_paths)}"
             )
         if require_matching_row_counts and datasets[0].row_counts != ds.row_counts:
             raise ValueError(
-                f"Dataset shard row counts differ: {datasets[0].row_counts} vs {ds.row_counts}"
+                f"Dataset file row counts differ: {datasets[0].row_counts} vs {ds.row_counts}"
             )
 
-    # Fast path when every shard across every dataset is already local.
+    # Fast path when every file across every dataset is already local.
     order = _file_order(n_files, shuffle_files_with_seed)
     has_remote = any(_as_local_path(p) is None for ds in datasets for p in ds.pq_paths)
     if not has_remote:
@@ -212,7 +212,7 @@ def iter_staged_file_tuples(
             )
         return
 
-    # Stage remote shard tuples in a bounded prefetch window on background threads,
+    # Stage remote file tuples in a bounded prefetch window on background threads,
     # unlinking each tuple's temporary files as soon as the consumer advances.
     max_workers = max(1, len(datasets) * max(1, prefetch))
     max_in_flight = prefetch + 1
