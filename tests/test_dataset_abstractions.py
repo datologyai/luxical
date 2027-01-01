@@ -11,7 +11,7 @@ import pytest
 
 from luxical.dataset_abstractions import (
     ManyParquetFileDataset,
-    _ObstoreSeekableFile,
+    _read_parquet_num_rows_obstore,
     iter_staged_file_tuples,
 )
 
@@ -165,9 +165,17 @@ def test_iter_staged_file_tuples_aligned_pairs_validation_and_early_exit(
         list(iter_staged_file_tuples(ds_docs, ds_bad))
 
 
-def test_obstore_seekable_file_reads_parquet_footer(tmp_path: Path) -> None:
+def test_obstore_suffix_footer_read_single_and_two_rpc_fallback(
+    tmp_path: Path,
+) -> None:
     shard = tmp_path / "footer.parquet"
     _write_shard(shard, [1, 2, 3, 4, 5])
     store = obstore.store.from_url(f"file://{tmp_path}")
-    with _ObstoreSeekableFile(obstore, store, "footer.parquet") as reader:
-        assert pq.ParquetFile(reader).metadata.num_rows == 5
+    assert _read_parquet_num_rows_obstore(obstore, store, "footer.parquet") == 5
+    # Force the 2-RPC fallback path when the initial suffix prefetch is smaller than the footer.
+    assert (
+        _read_parquet_num_rows_obstore(
+            obstore, store, "footer.parquet", footer_prefetch_bytes=16
+        )
+        == 5
+    )

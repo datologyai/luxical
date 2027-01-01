@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import hashlib
-import io
 import logging
 import os
 import shutil
+import struct
 import tempfile
 import threading
 from collections import deque
@@ -30,6 +30,7 @@ DEFAULT_BATCH_SIZE = 4096
 DEFAULT_METADATA_WORKERS = 16
 DEFAULT_PREFETCH_SHARDS = 1
 DEFAULT_DOWNLOAD_CHUNK_BYTES = 8 * 1024 * 1024
+DEFAULT_FOOTER_PREFETCH_BYTES = 64 * 1024
 
 _OBJECT_STORE_SCHEMES = frozenset(
     {"s3", "s3a", "gs", "gcs", "az", "abfs", "abfss", "http", "https"}
@@ -77,51 +78,27 @@ def _get_obstore(bucket_url: str) -> Any:
         return store
 
 
-class _ObstoreSeekableFile(io.RawIOBase):
-    """Minimal seekable range-reader for Parquet footer inspection via ``obstore``."""
-
-    def __init__(self, obstore_mod: Any, store: Any, key: str) -> None:
-        self._obstore = obstore_mod
-        self._store = store
-        self._key = key
-        self._size = int(obstore_mod.head(store, key)["size"])
-        self._pos = 0
-
-    def readable(self) -> bool:
-        return True
-
-    def seekable(self) -> bool:
-        return True
-
-    def tell(self) -> int:
-        return self._pos
-
-    def seek(self, offset: int, whence: int = io.SEEK_SET) -> int:
-        if whence == io.SEEK_SET:
-            self._pos = offset
-        elif whence == io.SEEK_CUR:
-            self._pos += offset
-        elif whence == io.SEEK_END:
-            self._pos = self._size + offset
-        else:
-            raise ValueError(f"Unsupported whence: {whence}")
-        if self._pos < 0:
-            raise ValueError(f"Negative seek position: {self._pos}")
-        return self._pos
-
-    def read(self, size: int = -1) -> bytes:
-        if self._pos >= self._size:
-            return b""
-        end = (
-            self._size
-            if size is None or size < 0
-            else min(self._size, self._pos + size)
+def _read_parquet_num_rows_obstore(
+    obstore_mod: Any,
+    store: Any,
+    key: str,
+    *,
+    footer_prefetch_bytes: int = DEFAULT_FOOTER_PREFETCH_BYTES,
+) -> int:
+    tail = bytes(
+        obstore_mod.get(
+            store, key, options={"range": {"suffix": footer_prefetch_bytes}}
+        ).bytes()
+    )
+    if len(tail) < 8 or tail[-4:] != b"PAR1":
+        raise ValueError(f"Invalid Parquet footer in {key!r}")
+    footer_len = struct.unpack("<I", tail[-8:-4])[0]
+    need = footer_len + 8
+    if len(tail) < need:
+        tail = bytes(
+            obstore_mod.get(store, key, options={"range": {"suffix": need}}).bytes()
         )
-        data = bytes(
-            self._obstore.get_range(self._store, self._key, start=self._pos, end=end)
-        )
-        self._pos += len(data)
-        return data
+    return int(pq.read_metadata(pa.BufferReader(b"PAR1" + tail[-need:])).num_rows)
 
 
 def _read_parquet_num_rows(path: str) -> int:
@@ -132,9 +109,7 @@ def _read_parquet_num_rows(path: str) -> int:
     obstore = _load_obstore() if split is not None else None
     if split is not None and obstore is not None:
         bucket_url, key = split
-        store = _get_obstore(bucket_url)
-        with _ObstoreSeekableFile(obstore, store, key) as reader:
-            return int(pq.ParquetFile(reader).metadata.num_rows)
+        return _read_parquet_num_rows_obstore(obstore, _get_obstore(bucket_url), key)
     with open_binary_path(path, "rb") as f:
         return int(pq.ParquetFile(f).metadata.num_rows)
 
