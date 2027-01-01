@@ -1,8 +1,31 @@
-"""Per-row asymmetric ``uint8`` weight quantization utilities."""
+"""Quantization utilities for Luxical weights and embeddings."""
 
 from __future__ import annotations
 
+import numpy as np
 import torch
+from numpy.typing import NDArray
+
+from luxical._native import uniform_scalar_quantize_u8
+
+
+def fast_8bit_uniform_scalar_quantize(
+    emb_matrix: NDArray[np.float32], limit: float
+) -> NDArray[np.uint8]:
+    """Uniformly quantize float32 embeddings in ``[-limit, limit]`` to ``uint8``."""
+    assert limit > 0
+    return uniform_scalar_quantize_u8(
+        np.ascontiguousarray(emb_matrix, dtype=np.float32), float(limit)
+    )
+
+
+def dequantize_8bit_uniform_scalar_quantized(
+    emb_quantized: NDArray[np.uint8], limit: float
+) -> NDArray[np.float32]:
+    """Dequantize ``uint8`` embeddings produced by :func:`fast_8bit_uniform_scalar_quantize`."""
+    assert limit > 0
+    bin_width = 2.0 * limit / 255.0
+    return -np.float32(limit) + np.float32(bin_width) * emb_quantized
 
 
 def quantize_rows_asymmetric_u8(

@@ -22,6 +22,7 @@ from .sparse_to_dense import (
     SparseTieredEmbeddingBag,
     SparseToDenseNetwork,
     TierCsrBatch,
+    TieredEmbeddingBag,
     shard_csr,
     tier_index_ranges,
 )
@@ -48,6 +49,7 @@ __all__ = [
     "ThermalBand",
     "ThermalEmbeddingLayout",
     "TierCsrBatch",
+    "TieredEmbeddingBag",
     "VocabularySelectionConfig",
     "load_arrow_tokenizer_from_file",
     "load_arrow_tokenizer_from_pretrained",

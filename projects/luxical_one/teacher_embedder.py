@@ -21,7 +21,7 @@ from tqdm.auto import tqdm
 from transformers import AutoModel, AutoTokenizer
 from transformers.tokenization_utils_fast import PreTrainedTokenizerFast
 
-from luxical.misc_utils import fast_8bit_uniform_scalar_quantize
+from luxical.quantization import fast_8bit_uniform_scalar_quantize
 
 NDArrayOfFloat = NDArray[np.floating[Any]]
 NDArrayOfUint8 = NDArray[np.uint8]

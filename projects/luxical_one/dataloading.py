@@ -9,10 +9,8 @@ import pyarrow as pa
 import torch
 
 from luxical.dataset_abstractions import ManyParquetFileDataset
-from luxical.misc_utils import (
-    dequantize_8bit_uniform_scalar_quantized,
-    pyarrow_fixed_size_list_array_to_numpy_ndarray,
-)
+from luxical.misc_utils import pyarrow_fixed_size_list_array_to_numpy_ndarray
+from luxical.quantization import dequantize_8bit_uniform_scalar_quantized
 
 logger = logging.getLogger(__name__)
 

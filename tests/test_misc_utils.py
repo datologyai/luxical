@@ -11,12 +11,14 @@ import torch
 from luxical.misc_utils import (
     csr_matrix_from_torch,
     csr_matrix_to_torch,
-    dequantize_8bit_uniform_scalar_quantized,
-    fast_8bit_uniform_scalar_quantize,
     l2_normalize,
     normalize_inplace,
     numpy_ndarray_to_pyarrow_fixed_size_list_array,
     pyarrow_fixed_size_list_array_to_numpy_ndarray,
+)
+from luxical.quantization import (
+    dequantize_8bit_uniform_scalar_quantized,
+    fast_8bit_uniform_scalar_quantize,
 )
 
 
