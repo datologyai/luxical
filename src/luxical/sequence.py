@@ -25,7 +25,6 @@ from luxical.quantization import (
 from luxical.sparse_to_dense import (
     EmbeddingTierSpec,
     QuantizedSparseTieredEmbeddingBag,
-    SparseTieredEmbeddingBag,
     TieredEmbeddingBag,
     tier_index_ranges,
 )
@@ -462,13 +461,12 @@ class TiedNgramEmbedder(nn.Module):
                         .mul(s_rows.unsqueeze(-1))
                         .add(b_rows.unsqueeze(-1))
                     )
+                elif isinstance(tier_weights, Sequence):
+                    raw = F.embedding(local_ids, tier_weights[k])
                 else:
-                    w_tier = (
-                        tier_weights.tier_weights[k]
-                        if isinstance(tier_weights, SparseTieredEmbeddingBag)
-                        else tier_weights[k]
+                    raw = F.embedding(
+                        local_ids, tier_weights.tier_layers_logical()[k].T
                     )
-                    raw = F.embedding(local_ids, w_tier)
                 projected = proj(raw.to(dtype=out_dtype)).to(dtype=out_dtype)
                 tier_ln = triton_scaled_layernorm(
                     projected,
@@ -731,7 +729,8 @@ class SequenceEncoder(nn.Module):
                     )
                 else:
                     raw = (
-                        embedding_bag.tier_weights[k][c0:c1]
+                        embedding_bag.tier_layers_logical()[k]
+                        .T[c0:c1]
                         .detach()
                         .to(device="cpu", dtype=torch.float32)
                     )
