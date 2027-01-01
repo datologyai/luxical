@@ -66,7 +66,8 @@ def create_test_model(*, legacy_embedding_relu: bool = False) -> LuxicalEmbeddin
 
 def write_legacy_npz_fixture(model: LuxicalEmbeddingModel, path: str | Path) -> None:
     """Create a version-1 fixture to exercise the legacy reader."""
-    ngram_keys, ngram_values = model.lexical_feature_extractor.unpacked_ngram_map
+    ngram_keys = model.lexical_feature_extractor.ngram_keys
+    ngram_values = model.lexical_feature_extractor.ngram_values
     layers = _dense_layers_as_numpy(model.dense_projector)
     with open_binary_path(str(path), "wb") as checkpoint:
         np.savez(
@@ -102,8 +103,14 @@ def assert_same_model_state(
         right.lexical_feature_extractor.vocabulary_ngrams,
     )
     assert_same_ngram_maps(
-        left.lexical_feature_extractor.unpacked_ngram_map,
-        right.lexical_feature_extractor.unpacked_ngram_map,
+        (
+            left.lexical_feature_extractor.ngram_keys,
+            left.lexical_feature_extractor.ngram_values,
+        ),
+        (
+            right.lexical_feature_extractor.ngram_keys,
+            right.lexical_feature_extractor.ngram_values,
+        ),
     )
     np.testing.assert_array_equal(
         left.lexical_feature_extractor.idf_values,
@@ -111,8 +118,8 @@ def assert_same_model_state(
     )
     assert left.dense_projector.embedding_tiers == right.dense_projector.embedding_tiers
     assert (
-        left.dense_projector.has_legacy_embedding_relu
-        == right.dense_projector.has_legacy_embedding_relu
+        left.dense_projector._legacy_embedding_relu
+        == right.dense_projector._legacy_embedding_relu
     )
     left_layers = _dense_layers_as_numpy(left.dense_projector)
     right_layers = _dense_layers_as_numpy(right.dense_projector)

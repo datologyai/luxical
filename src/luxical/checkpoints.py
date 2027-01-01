@@ -149,16 +149,15 @@ def model_to_tensor_state_dict(
     # Luxical 2.0+ does not target v1 for new models, but v1 serialization is retained so
     # loaded 1.x models (which require the post-embedding ReLU absent from v4/v5) can still
     # be fine-tuned, re-saved, or exported to Hugging Face safetensors without losing parity.
-    if projector.has_legacy_embedding_relu:
+    if projector._legacy_embedding_relu:
         if model.thermal_layout is not None:
             raise ValueError("Legacy v1 checkpoints do not support thermal_layout.")
         if embedding_bag.is_quantized:
             raise ValueError("Legacy v1 checkpoints do not support quantized weights.")
-        ngram_keys, ngram_values = extractor.unpacked_ngram_map
         put("version", torch.tensor([1], dtype=torch.int64))
         put("recognized_ngrams", torch.from_numpy(extractor.vocabulary_ngrams))
-        put("ngram_keys", torch.from_numpy(ngram_keys))
-        put("ngram_vals", torch.from_numpy(ngram_values))
+        put("ngram_keys", torch.from_numpy(extractor.ngram_keys))
+        put("ngram_vals", torch.from_numpy(extractor.ngram_values))
         put("idf_values", torch.from_numpy(extractor.idf_values))
         all_layers = _dense_layers_as_numpy(projector)
         put("num_layers", torch.tensor([len(all_layers)], dtype=torch.int64))

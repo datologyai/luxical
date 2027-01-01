@@ -68,11 +68,7 @@ class LuxicalEmbeddingModel:
 
     @property
     def vocab_size(self) -> int:
-        return int(self.lexical_feature_extractor.vocabulary_ngrams.shape[0])
-
-    @property
-    def max_ngram_length(self) -> int:
-        return self.lexical_feature_extractor.max_ngram_length
+        return self.lexical_feature_extractor.vocab_size
 
     @property
     def device(self) -> torch.device:

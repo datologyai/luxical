@@ -91,10 +91,6 @@ class LexicalFeatureExtractor:
     def max_ngram_length(self) -> int:
         return int(self.vocabulary_ngrams.shape[1])
 
-    @property
-    def unpacked_ngram_map(self) -> tuple[NDArray[np.int64], NDArray[np.uint32]]:
-        return self.ngram_keys, self.ngram_values
-
     @cached_property
     def native_featurizer(self) -> NativeFeaturizer:
         return NativeFeaturizer(

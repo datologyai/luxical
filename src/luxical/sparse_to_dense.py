@@ -811,16 +811,8 @@ class SparseToDenseNetwork(nn.Module):
         return self.embedding_bag.tier_specs
 
     @property
-    def has_legacy_embedding_relu(self) -> bool:
-        return self._legacy_embedding_relu
-
-    @property
     def input_dim(self) -> int:
         return self.embedding_bag.num_embeddings
-
-    @property
-    def mlp_dims(self) -> tuple[int, ...]:
-        return tuple(int(layer.shape[0]) for layer in self.dense_layers)
 
     @property
     def output_dim(self) -> int:
@@ -838,7 +830,7 @@ class SparseToDenseNetwork(nn.Module):
                 f"{s.vocab_size}:{s.num_shards}×{s.embedding_dim}" for s in tiers
             )
             dims = [f"{self.input_dim} --[{desc}]--> {self.embedding_bag.output_dim}"]
-        dims.extend(str(d) for d in self.mlp_dims)
+        dims.extend(str(int(layer.shape[0])) for layer in self.dense_layers)
         return f"SparseToDenseNetwork(architecture={' → '.join(dims)}, mlp_layers={len(self.dense_layers)}, device={self.device!r})"
 
     def forward(self, batch: ShardedCsrBatch) -> torch.Tensor:

@@ -315,7 +315,9 @@ def test_tiered_model_v5_roundtrip_init_and_vocab_fitting(tmp_path) -> None:
         EmbeddingTierSpec(vocab_size=3, embedding_dim=12, num_shards=2),
         EmbeddingTierSpec(vocab_size=2, embedding_dim=8, num_shards=2),
     )
-    assert model.dense_projector.mlp_dims == (16, 6)
+    assert tuple(
+        int(layer.shape[0]) for layer in model.dense_projector.dense_layers
+    ) == (16, 6)
     assert model.dense_projector.dense_layers[0].shape == (16, 40)
     state = model_to_tensor_state_dict(model)
     assert int(state["embedder.version"].item()) == CURRENT_MODEL_FORMAT_VERSION
@@ -422,7 +424,6 @@ def test_model_convenience_properties_and_methods() -> None:
     assert (
         model.vocab_size == model.lexical_feature_extractor.vocabulary_ngrams.shape[0]
     )
-    assert model.max_ngram_length == model.lexical_feature_extractor.max_ngram_length
     assert model.device == torch.device("cpu")
 
     assert model.eval() is model
@@ -518,7 +519,8 @@ def test_quantized_u8_model_v5_checkpoint_roundtrip_and_v4_compat(tmp_path) -> N
     np.testing.assert_array_equal(reloaded_mem.batch_embed_texts(texts), q_emb)
 
     # Loading a legacy v4 checkpoint with embedding_bag_dtype=torch.uint8 quantizes on load.
-    ngram_keys, ngram_vals = f32_model.lexical_feature_extractor.unpacked_ngram_map
+    ngram_keys = f32_model.lexical_feature_extractor.ngram_keys
+    ngram_vals = f32_model.lexical_feature_extractor.ngram_values
     v4_state = dict(f32_v5_state)
     v4_state["embedder.version"] = torch.tensor([4], dtype=torch.int64)
     v4_state["embedder.ngram_keys"] = torch.from_numpy(ngram_keys)

@@ -116,7 +116,8 @@ def _tiny_embedder(
 
 
 def _ngram_map(embedder: LuxicalEmbeddingModel) -> dict[int, int]:
-    keys, vals = embedder.lexical_feature_extractor.unpacked_ngram_map
+    keys = embedder.lexical_feature_extractor.ngram_keys
+    vals = embedder.lexical_feature_extractor.ngram_values
     return {int(key): int(val) for key, val in zip(keys, vals, strict=True)}
 
 
