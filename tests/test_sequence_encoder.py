@@ -29,13 +29,13 @@ def _build_hybrid_model(
     *,
     token_dim: int = 16,
     state_dim: int = 12,
-    max_ngram_order: int = 5,
+    max_ngram_length: int = 5,
     max_tokens: int | None = 64,
     max_vocab_size: int = 0,
     thermal: bool = False,
     seed: int = 7,
 ):
-    # Ascending frequency order (row V-1 most frequent) with orders 1..5.
+    # Ascending frequency order (row V-1 most frequent) with n-gram lengths 1..5.
     ngrams = np.array(
         [
             [1, 2, 3, 4, 5],
@@ -70,7 +70,7 @@ def _build_hybrid_model(
     seq_cfg = SequenceEncoderConfig(
         token_dim=token_dim,
         state_dim=state_dim,
-        max_ngram_order=max_ngram_order,
+        max_ngram_length=max_ngram_length,
         max_tokens=max_tokens,
         max_vocab_size=max_vocab_size,
     )
@@ -93,7 +93,7 @@ def test_pure_bow_model_has_none_sequence_encoder() -> None:
 
 
 def test_lookup_table_rust_matches_pytorch_with_oov_and_multigram() -> None:
-    model = _build_hybrid_model(max_ngram_order=5, max_tokens=16)
+    model = _build_hybrid_model(max_ngram_length=5, max_tokens=16)
     model.eval()
     encoder = model.sequence_encoder
     assert isinstance(encoder, SequenceEncoder)
@@ -139,7 +139,7 @@ def test_lookup_table_rust_matches_pytorch_with_oov_and_multigram() -> None:
 
 
 def test_max_vocab_size_cap_parity_between_rust_and_pytorch() -> None:
-    model = _build_hybrid_model(max_ngram_order=5, max_tokens=32, max_vocab_size=7)
+    model = _build_hybrid_model(max_ngram_length=5, max_tokens=32, max_vocab_size=7)
     model.eval()
     encoder = model.sequence_encoder
     assert isinstance(encoder, SequenceEncoder)
@@ -176,7 +176,7 @@ def test_max_vocab_size_cap_parity_between_rust_and_pytorch() -> None:
 
 
 def test_training_autograd_flows_to_bag_and_sequence_encoder_parameters() -> None:
-    model = _build_hybrid_model(max_ngram_order=5, max_tokens=32)
+    model = _build_hybrid_model(max_ngram_length=5, max_tokens=32)
     model.train()
     texts = [
         "luxical sparse dense runtime model",
@@ -359,7 +359,7 @@ def test_hybrid_bfloat16_forward_matches_fp32() -> None:
 
 
 def test_direct_dense_projector_call_without_featurizer_preserves_multigrams() -> None:
-    model = _build_hybrid_model(max_ngram_order=5).eval().with_sequence_lookup_table()
+    model = _build_hybrid_model(max_ngram_length=5).eval().with_sequence_lookup_table()
     texts = ["luxical sparse dense runtime model", "model runtime dense sparse luxical"]
     sharded = model.featurize_texts_to_sharded_csr(texts)
     with torch.inference_mode():
@@ -381,7 +381,9 @@ def test_deepcopy_and_getstate_omit_lookup_table() -> None:
     assert encoder.lookup_table is orig_table
 
 
-def test_tied_ngram_embedder_supports_arbitrary_order_and_large_vocab_ids() -> None:
+def test_tied_ngram_embedder_supports_arbitrary_ngram_length_and_large_vocab_ids() -> (
+    None
+):
     empty = np.uint32(0xFFFFFFFF)
     high_tok = 1_100_000  # Exceeds the old 2^20 bit-packing limit.
     vocab_ngrams = np.full((5, 7), empty, dtype=np.uint32)
@@ -393,7 +395,7 @@ def test_tied_ngram_embedder_supports_arbitrary_order_and_large_vocab_ids() -> N
     idf = np.array([1.0, 2.0, 3.0, 4.0, 1.5], dtype=np.float32)
     tiers = (EmbeddingTierSpec(vocab_size=5, embedding_dim=16, num_shards=1),)
 
-    cfg = SequenceEncoderConfig(token_dim=16, state_dim=16, max_ngram_order=7)
+    cfg = SequenceEncoderConfig(token_dim=16, state_dim=16, max_ngram_length=7)
     encoder = SequenceEncoder(
         config=cfg,
         vocab_size=high_tok + 10,
@@ -415,7 +417,7 @@ def test_tied_ngram_embedder_supports_arbitrary_order_and_large_vocab_ids() -> N
     offsets = np.array([0, 7], dtype=np.int64)
     token_ids = torch.from_numpy(seq.astype(np.int64)).unsqueeze(0)
     mask = torch.ones_like(token_ids, dtype=torch.bool)
-    vidxs = encoder.tied_embedder.lookup_all_orders(token_ids, mask)
+    vidxs = encoder.tied_embedder.lookup_all_lengths(token_ids, mask)
     assert len(vidxs) == 7
     assert int(vidxs[0][0, 0].item()) == 0
     assert int(vidxs[1][0, 1].item()) == 1
@@ -433,7 +435,7 @@ def test_tied_ngram_embedder_supports_arbitrary_order_and_large_vocab_ids() -> N
 
 
 def test_hybrid_sharded_csr_batch_select_rows_preserves_tokens() -> None:
-    model = _build_hybrid_model(max_ngram_order=2)
+    model = _build_hybrid_model(max_ngram_length=2)
     texts = ["hello world alpha", "beta gamma", "world alpha beta"]
     batch = model.featurize_texts_to_sharded_csr(texts)
     order = [2, 0]

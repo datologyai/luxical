@@ -236,28 +236,28 @@ impl VocabTable {
         }
     }
 
-    /// Position-aligned n-gram lookup for orders `2..=eff_order` ending at each token position.
-    /// Writes into `out_vidx` of length `tokens.len() * (eff_order - 1)` in row-major order
-    /// `[pos * stride + (order - 2)]`, with `-1` on miss.
+    /// Position-aligned n-gram lookup for n-gram lengths `2..=eff_max_len` ending at each token position.
+    /// Writes into `out_vidx` of length `tokens.len() * (eff_max_len - 1)` in row-major order
+    /// `[pos * stride + (ngram_len - 2)]`, with `-1` on miss.
     #[inline]
     pub fn scan_positional_ngrams_all(
         &self,
         tokens: &[u32],
+        vocab_max_ngram_length: usize,
         max_ngram_length: usize,
-        max_ngram_order: usize,
         out_vidx: &mut [i32],
     ) {
         let n = tokens.len();
-        let eff_order = if max_ngram_order == 0 {
-            max_ngram_length
+        let eff_max_len = if max_ngram_length == 0 {
+            vocab_max_ngram_length
         } else {
-            max_ngram_order.min(max_ngram_length)
+            max_ngram_length.min(vocab_max_ngram_length)
         };
-        if n == 0 || eff_order < 2 || self.len == 0 {
+        if n == 0 || eff_max_len < 2 || self.len == 0 {
             out_vidx.fill(-1);
             return;
         }
-        let stride = eff_order - 1;
+        let stride = eff_max_len - 1;
         debug_assert!(out_vidx.len() >= n * stride);
         out_vidx[..n * stride].fill(-1);
 
@@ -275,7 +275,7 @@ impl VocabTable {
         let mut count = 0usize;
 
         for start in 0..n {
-            let max_len = eff_order.min(n - start);
+            let max_len = eff_max_len.min(n - start);
             if max_len < 2 {
                 continue;
             }
@@ -284,15 +284,15 @@ impl VocabTable {
             for offset in 1..max_len {
                 let tok = unsafe { *tokens.get_unchecked(start + offset) };
                 h = fnv1a_step_u32(h, tok);
-                let rem = max_ngram_length - 1 - offset;
+                let rem = vocab_max_ngram_length - 1 - offset;
                 let full_h = fnv1a_pad_empty(h, rem);
                 let slot = Self::slot_for(full_h, shift, mask);
                 let end_pos = start + offset;
-                let ord_idx = offset - 1;
+                let len_idx = offset - 1;
 
                 hash_buf[count] = full_h;
                 slot_buf[count] = slot;
-                out_idx_buf[count] = end_pos * stride + ord_idx;
+                out_idx_buf[count] = end_pos * stride + len_idx;
                 prefetch_read(unsafe { keys_ptr.add(slot) });
                 count += 1;
 
@@ -406,7 +406,7 @@ mod tests {
         // pos 4: (1,2) -> 1, (3,1,2) -> -1
         assert_eq!(out, vec![-1, -1, 1, -1, 2, 3, -1, -1, 1, -1]);
 
-        // Clamped to max_ngram_order=2 (bigrams only)
+        // Clamped to max_ngram_length=2 (bigrams only)
         let mut out2 = vec![0i32; tokens.len()];
         table.scan_positional_ngrams_all(&tokens, max_len, 2, &mut out2);
         assert_eq!(out2, vec![-1, 1, 2, -1, 1]);

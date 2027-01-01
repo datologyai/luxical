@@ -531,7 +531,7 @@ def _sequence_encoder_named_tensors(
         pairs.append((f"{SEQ_TIER_PROJ_PREFIX}_{t}", proj.weight))
     pairs.extend(
         [
-            ("seq_order_weights", te.order_weights),
+            ("seq_ngram_length_weights", te.ngram_length_weights),
             ("seq_oov_emb", te.oov_emb),
             ("seq_emb_norm_weight", te.emb_norm.weight),
             ("seq_emb_norm_bias", te.emb_norm.bias),
@@ -564,7 +564,7 @@ def _put_sequence_encoder_state(
             [
                 cfg.token_dim,
                 cfg.state_dim,
-                te.max_ngram_order,
+                te.max_ngram_length,
                 0 if cfg.max_tokens is None else cfg.max_tokens,
                 cfg.max_vocab_size,
                 sequence_encoder.vocab_size,
@@ -591,7 +591,7 @@ def _load_sequence_encoder_state(
     (
         token_dim,
         state_dim,
-        max_ngram_order,
+        max_ngram_length,
         max_tokens_raw,
         max_vocab_size,
         vocab_size_uni,
@@ -599,7 +599,7 @@ def _load_sequence_encoder_state(
     encoder_config = SequenceEncoderConfig(
         token_dim=token_dim,
         state_dim=state_dim,
-        max_ngram_order=max_ngram_order,
+        max_ngram_length=max_ngram_length,
         max_tokens=None if max_tokens_raw == 0 else max_tokens_raw,
         max_vocab_size=max_vocab_size,
     )

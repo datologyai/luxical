@@ -37,23 +37,23 @@ _FNV_OFFSET_BASIS_U64 = np.uint64(14_695_981_039_346_656_037)
 _FNV_OFFSET_BASIS_I64 = int(_FNV_OFFSET_BASIS_U64.view(np.int64))
 _FNV_PRIME_U64 = np.uint64(1_099_511_628_211)
 _FNV_PRIME_I64 = 1_099_511_628_211
-_INIT_ORDER_WEIGHTS = (1.0, 0.5, 0.5, 0.35, 0.35)
-_ORDER_WEIGHT_DECAY = 0.7
+_INIT_NGRAM_LENGTH_WEIGHTS = (1.0, 0.5, 0.5, 0.35, 0.35)
+_NGRAM_LENGTH_WEIGHT_DECAY = 0.7
 
 
 @dataclass(frozen=True)
 class SequenceEncoderConfig:
     """Configuration for :class:`SequenceEncoder`.
 
-    Note: The fused CUDA Triton scan kernel holds the full ``state_dim`` state vector in a
-    single CTA (``BLOCK_D <= 512``) so document-query pooling reductions stay intra-CTA.
-    Setting ``state_dim > 512`` falls back to sequential PyTorch and will be substantially
-    slower on GPU.
+    Note: Setting ``state_dim > 512`` falls back to sequential PyTorch and will be substantially
+    slower on GPU. This limit arises because the fused CUDA Triton scan kernel holds the full
+    ``state_dim`` state vector in a single CTA (``BLOCK_D <= 512``) in order for document-query
+    pooling reductions to stay intra-CTA.
     """
 
     token_dim: int = 256
     state_dim: int = 256
-    max_ngram_order: int = 5
+    max_ngram_length: int = 5
     max_tokens: int | None = 1024
     max_vocab_size: int = 0
     output_scale_init: float = 1.0
@@ -61,14 +61,19 @@ class SequenceEncoderConfig:
     def __post_init__(self) -> None:
         assert self.token_dim >= 1
         assert self.state_dim >= 1
-        assert self.max_ngram_order >= 1
+        assert self.max_ngram_length >= 1
         assert self.max_tokens is None or self.max_tokens >= 1
         assert self.max_vocab_size >= 0
 
 
 @dataclass(frozen=True)
 class SequenceLookupTable:
-    """Precomputed per-row asymmetric ``uint8`` lookup table (``5*D + 2`` columns) for fast CPU inference."""
+    """Precomputed per-row asymmetric ``uint8`` lookup table (``5*D + 2`` columns) for fast CPU inference.
+
+    Folds each vocabulary row's tier projection, LayerNorm, and directional scan/gate/query
+    projections into a single quantized table so CPU inference avoids all token-level matmuls
+    by using table lookups instead.
+    """
 
     qtable: NDArray[np.uint8]
     scales: NDArray[np.float32]
@@ -78,35 +83,21 @@ class SequenceLookupTable:
     unigram_vidx: NDArray[np.int32]
 
 
-def make_multitimescale_gate_bias(
-    dim: int,
-    *,
-    min_half_life: float = DEFAULT_MIN_HALF_LIFE,
-    max_half_life: float = DEFAULT_MAX_HALF_LIFE,
-) -> torch.Tensor:
-    """Initialize signed gate biases for log-spaced half-lives in `[min_half_life, max_half_life]`."""
-    assert dim >= 1
-    half_lives = torch.exp(
-        torch.linspace(
-            math.log(min_half_life),
-            math.log(max_half_life),
-            steps=dim,
-            dtype=torch.float32,
-        )
-    )
-    target_a = torch.pow(2.0, -1.0 / half_lives).clamp(min=1e-4, max=0.999)
-    return torch.atanh(target_a)
-
-
 class TiedNgramEmbedder(nn.Module):
-    """Maps token sequences to Pre-Sum Static LN vectors tied to Luxical's tiered n-gram table."""
+    """Produces per-token embeddings by reusing Luxical's tiered n-gram embedding table.
+
+    At each token position, looks up every matching vocabulary n-gram ending at that token
+    (lengths ``1..max_ngram_length``), projects each hit from its tier width to ``token_dim``,
+    applies IDF and learned n-gram-length scaling plus a shared static LayerNorm, and sums the
+    resulting vectors (falling back to a learned OOV vector when the unigram is missing).
+    """
 
     idf_norm: torch.Tensor
     unigram_vidx: torch.Tensor
-    ho_hashes: torch.Tensor
-    ho_vidx: torch.Tensor
+    multigram_hashes: torch.Tensor
+    multigram_vidx: torch.Tensor
     vocab_tokens: torch.Tensor
-    ngram_orders: torch.Tensor
+    ngram_lengths: torch.Tensor
     _tier_bounds: torch.Tensor
 
     def __init__(
@@ -117,28 +108,30 @@ class TiedNgramEmbedder(nn.Module):
         vocabulary_ngrams: NDArray[np.integer[Any]],
         idf_values: NDArray[np.float32],
         tier_specs: Sequence[EmbeddingTierSpec],
-        max_ngram_order: int = 5,
+        max_ngram_length: int = 5,
         max_vocab_size: int = 0,
         init_seed: int = 0,
     ) -> None:
         super().__init__()
-        assert max_ngram_order >= 1
+        assert max_ngram_length >= 1
         assert vocab_size >= 1
 
+        # Unpack vocabulary shape and clamp max_ngram_length to the vocabulary's column width.
         vocab_u32 = np.asarray(vocabulary_ngrams, dtype=np.uint32)
         assert vocab_u32.ndim == 2
         total_vocab, width = vocab_u32.shape
-        eff_max_order = min(max_ngram_order, width)
+        eff_max_length = min(max_ngram_length, width)
 
         self.vocab_size = int(vocab_size)
         self.token_dim = int(token_dim)
-        self.max_ngram_order = int(eff_max_order)
+        self.max_ngram_length = int(eff_max_length)
         self.max_vocab_size = int(max_vocab_size)
         self.total_vocab = int(total_vocab)
         self.min_vidx = (
             max(0, total_vocab - max_vocab_size) if max_vocab_size > 0 else 0
         )
 
+        # Build tier index bounds and per-tier linear projections into token_dim.
         ranges = tier_index_ranges(tier_specs)
         self.tier_ranges = ranges
         self.register_buffer(
@@ -161,26 +154,27 @@ class TiedNgramEmbedder(nn.Module):
             tier_projs.append(proj)
         self.tier_projs = tier_projs
 
+        # Initialize OOV fallback embedding, learned per-n-gram-length weights, and static LayerNorm.
         self.oov_emb = nn.Parameter(torch.zeros(token_dim, dtype=torch.float32))
         init_weights = [
-            _INIT_ORDER_WEIGHTS[i]
-            if i < len(_INIT_ORDER_WEIGHTS)
-            else _INIT_ORDER_WEIGHTS[-1]
-            * (_ORDER_WEIGHT_DECAY ** (i - len(_INIT_ORDER_WEIGHTS) + 1))
-            for i in range(eff_max_order)
+            _INIT_NGRAM_LENGTH_WEIGHTS[i]
+            if i < len(_INIT_NGRAM_LENGTH_WEIGHTS)
+            else _INIT_NGRAM_LENGTH_WEIGHTS[-1]
+            * (_NGRAM_LENGTH_WEIGHT_DECAY ** (i - len(_INIT_NGRAM_LENGTH_WEIGHTS) + 1))
+            for i in range(eff_max_length)
         ]
-        self.order_weights = nn.Parameter(
+        self.ngram_length_weights = nn.Parameter(
             torch.tensor(init_weights, dtype=torch.float32)
         )
         self.emb_norm = nn.LayerNorm(token_dim)
 
-        orders = np.sum(vocab_u32 != _EMPTY_NGRAM_TOKEN, axis=1).astype(np.int64)
+        # Precompute each vocabulary row's n-gram length and mean-normalized IDF scale.
+        lengths = np.sum(vocab_u32 != _EMPTY_NGRAM_TOKEN, axis=1).astype(np.int64)
         self.register_buffer(
-            "ngram_orders",
-            torch.from_numpy(orders),
+            "ngram_lengths",
+            torch.from_numpy(lengths),
             persistent=False,
         )
-
         idf_arr = np.asarray(idf_values, dtype=np.float32)
         idf_mean = float(np.mean(idf_arr)) if idf_arr.size > 0 else 1.0
         idf_norm = idf_arr / max(idf_mean, 1e-6)
@@ -190,27 +184,27 @@ class TiedNgramEmbedder(nn.Module):
             persistent=False,
         )
 
-        # Order 1 (unigrams): O(1) lookup table [vocab_size] -> global vocab_idx or -1.
+        # Length 1 (unigrams): O(1) lookup table [vocab_size] -> global vocab_idx or -1.
         unigram_vidx = np.full(self.vocab_size, -1, dtype=np.int32)
-        u_rows = self._order_rows(vocab_u32, width, 1)
+        u_rows = self._rows_of_length(vocab_u32, width, 1)
         if u_rows.size > 0:
             unigram_vidx[vocab_u32[u_rows, 0]] = u_rows.astype(np.int32)
         self.register_buffer(
             "unigram_vidx", torch.from_numpy(unigram_vidx), persistent=False
         )
 
-        # Orders 2..=max_ngram_order: packed sorted 64-bit token-wise FNV-1a hash slices + exact token table.
+        # Lengths 2..=max_ngram_length: packed sorted 64-bit token-wise FNV-1a hash slices + exact token table.
         hash_parts: list[NDArray[np.int64]] = []
         vidx_parts: list[NDArray[np.int32]] = []
         bounds: list[tuple[int, int]] = []
         max_buckets: list[int] = []
         cursor = 0
-        for order in range(2, self.max_ngram_order + 1):
-            rows = self._order_rows(vocab_u32, width, order)
+        for ngram_len in range(2, self.max_ngram_length + 1):
+            rows = self._rows_of_length(vocab_u32, width, ngram_len)
             if rows.size > 0:
                 h = np.full(rows.shape[0], _FNV_OFFSET_BASIS_U64, dtype=np.uint64)
                 with np.errstate(over="ignore"):
-                    for col in range(order):
+                    for col in range(ngram_len):
                         h = (
                             h ^ vocab_u32[rows, col].astype(np.uint64)
                         ) * _FNV_PRIME_U64
@@ -238,99 +232,110 @@ class TiedNgramEmbedder(nn.Module):
                 bounds.append((cursor, cursor))
                 max_buckets.append(1)
 
-        ho_hashes = (
+        # Register packed multi-token n-gram hash tables and exact token verification buffer.
+        multigram_hashes = (
             np.concatenate(hash_parts) if hash_parts else np.empty(0, dtype=np.int64)
         )
-        ho_vidx = (
+        multigram_vidx = (
             np.concatenate(vidx_parts) if vidx_parts else np.empty(0, dtype=np.int32)
         )
         vocab_tokens = (
-            np.ascontiguousarray(vocab_u32[:, : self.max_ngram_order], dtype=np.int32)
-            if self.max_ngram_order >= 2 and ho_hashes.size > 0
+            np.ascontiguousarray(vocab_u32[:, : self.max_ngram_length], dtype=np.int32)
+            if self.max_ngram_length >= 2 and multigram_hashes.size > 0
             else np.empty((0, 0), dtype=np.int32)
         )
-        self.register_buffer("ho_hashes", torch.from_numpy(ho_hashes), persistent=False)
-        self.register_buffer("ho_vidx", torch.from_numpy(ho_vidx), persistent=False)
+        self.register_buffer(
+            "multigram_hashes", torch.from_numpy(multigram_hashes), persistent=False
+        )
+        self.register_buffer(
+            "multigram_vidx", torch.from_numpy(multigram_vidx), persistent=False
+        )
         self.register_buffer(
             "vocab_tokens", torch.from_numpy(vocab_tokens), persistent=False
         )
-        self._ho_order_bounds: tuple[tuple[int, int], ...] = tuple(bounds)
-        self._ho_max_buckets: tuple[int, ...] = tuple(max_buckets)
+        self._multigram_bounds: tuple[tuple[int, int], ...] = tuple(bounds)
+        self._multigram_max_buckets: tuple[int, ...] = tuple(max_buckets)
 
-    def _order_rows(
-        self, vocab_u32: NDArray[np.uint32], width: int, order: int
+    def _rows_of_length(
+        self, vocab_u32: NDArray[np.uint32], width: int, ngram_len: int
     ) -> NDArray[np.intp]:
-        if self.max_ngram_order < order or width < order:
+        if self.max_ngram_length < ngram_len or width < ngram_len:
             return np.empty(0, dtype=np.intp)
-        mask = np.all(vocab_u32[:, :order] < self.vocab_size, axis=1)
-        if width > order:
-            mask &= vocab_u32[:, order] == _EMPTY_NGRAM_TOKEN
+        mask = np.all(vocab_u32[:, :ngram_len] < self.vocab_size, axis=1)
+        if width > ngram_len:
+            mask &= vocab_u32[:, ngram_len] == _EMPTY_NGRAM_TOKEN
         rows = np.nonzero(mask)[0]
         if self.min_vidx > 0:
             rows = rows[rows >= self.min_vidx]
         return rows
 
-    def _lookup_all_orders_tensor(
+    def _lookup_all_lengths_tensor(
         self,
         token_ids: torch.Tensor,
         mask: torch.Tensor,
     ) -> torch.Tensor:
-        """Return `[max_ngram_order, B, L]` int32 global vocab indices (or `-1`) directly."""
+        """Return `[max_ngram_length, B, L]` int32 global vocab indices (or `-1`) directly."""
+        # Resolve unigrams (length 1) via direct table lookup.
         bsz, seq_len = token_ids.shape
         in_vocab = mask & (token_ids >= 0) & (token_ids < self.vocab_size)
         safe_ids = token_ids.clamp(0, self.vocab_size - 1)
         vidxs = torch.full(
-            (self.max_ngram_order, bsz, seq_len),
+            (self.max_ngram_length, bsz, seq_len),
             -1,
             dtype=torch.int32,
             device=token_ids.device,
         )
         vidxs[0] = torch.where(in_vocab, self.unigram_vidx[safe_ids], -1)
 
-        if self.max_ngram_order < 2 or seq_len < 2 or self.ho_hashes.numel() == 0:
+        if (
+            self.max_ngram_length < 2
+            or seq_len < 2
+            or self.multigram_hashes.numel() == 0
+        ):
             return vidxs
 
+        # Resolve lengths 2..=max_ngram_length via incremental 64-bit FNV-1a (two's-complement
+        # int64 matches NumPy uint64 bit-for-bit) and binary search + exact token verification.
         safe_i32 = safe_ids.to(torch.int32)
         safe_i64 = safe_ids.to(torch.int64)
-        # Incremental token-wise 64-bit FNV-1a in two's-complement int64 matches NumPy uint64 bit-for-bit.
         h = (safe_i64 ^ _FNV_OFFSET_BASIS_I64) * _FNV_PRIME_I64
         valid = in_vocab
-        for order in range(2, self.max_ngram_order + 1):
-            if seq_len < order:
+        for ngram_len in range(2, self.max_ngram_length + 1):
+            if seq_len < ngram_len:
                 break
-            win_len = seq_len - order + 1
-            valid = valid[:, :-1] & in_vocab[:, order - 1 :]
-            h = (h[:, :-1] ^ safe_i64[:, order - 1 :]) * _FNV_PRIME_I64
+            win_len = seq_len - ngram_len + 1
+            valid = valid[:, :-1] & in_vocab[:, ngram_len - 1 :]
+            h = (h[:, :-1] ^ safe_i64[:, ngram_len - 1 :]) * _FNV_PRIME_I64
 
-            start, end = self._ho_order_bounds[order - 2]
+            start, end = self._multigram_bounds[ngram_len - 2]
             if start == end:
                 continue
-            order_hashes = self.ho_hashes[start:end]
-            order_vidx = self.ho_vidx[start:end]
+            len_hashes = self.multigram_hashes[start:end]
+            len_vidx = self.multigram_vidx[start:end]
             n = end - start
-            idx = torch.searchsorted(order_hashes, h)
+            idx = torch.searchsorted(len_hashes, h)
             out = torch.full(h.shape, -1, dtype=torch.int32, device=token_ids.device)
-            for offset in range(self._ho_max_buckets[order - 2]):
+            for offset in range(self._multigram_max_buckets[ngram_len - 2]):
                 probe = (idx + offset).clamp(max=n - 1)
-                cand_vidx = order_vidx[probe]
-                hit = (out < 0) & (order_hashes[probe] == h) & valid
-                for col in range(order):
+                cand_vidx = len_vidx[probe]
+                hit = (out < 0) & (len_hashes[probe] == h) & valid
+                for col in range(ngram_len):
                     hit = hit & (
                         self.vocab_tokens[cand_vidx, col]
                         == safe_i32[:, col : col + win_len]
                     )
                 out = torch.where(hit, cand_vidx, out)
-            vidxs[order - 1, :, order - 1 :] = out
+            vidxs[ngram_len - 1, :, ngram_len - 1 :] = out
 
         return vidxs
 
-    def lookup_all_orders(
+    def lookup_all_lengths(
         self,
         token_ids: torch.Tensor,
         mask: torch.Tensor,
     ) -> list[torch.Tensor]:
-        """Return list of `[B, L]` global vocab indices (or `-1`) for orders `1..max_ngram_order`."""
-        return list(self._lookup_all_orders_tensor(token_ids, mask).unbind(0))
+        """Return list of `[B, L]` global vocab indices (or `-1`) for n-gram lengths `1..max_ngram_length`."""
+        return list(self._lookup_all_lengths_tensor(token_ids, mask).unbind(0))
 
     def forward(
         self,
@@ -338,6 +343,7 @@ class TiedNgramEmbedder(nn.Module):
         mask: torch.Tensor,
         embedding_bag: TieredEmbeddingBag,
     ) -> torch.Tensor:
+        # 1. Resolve matched n-gram vocab indices across lengths 1..=max_ngram_length.
         bsz, seq_len = token_ids.shape
         bt = bsz * seq_len
         out_dtype = (
@@ -345,10 +351,8 @@ class TiedNgramEmbedder(nn.Module):
             if token_ids.is_cuda and torch.is_autocast_enabled("cuda")
             else self.emb_norm.weight.dtype
         )
-
-        # 1. Resolve matched n-gram vocab indices across orders 1..=max_ngram_order.
-        vidxs = self._lookup_all_orders_tensor(token_ids, mask)
-        ow = self.order_weights.to(dtype=out_dtype)
+        vidxs = self._lookup_all_lengths_tensor(token_ids, mask)
+        lw = self.ngram_length_weights.to(dtype=out_dtype)
 
         # 2. Sort matched hits by vocab id so tier partitioning uses one small searchsorted
         #    transfer (instead of K GPU syncs) and embedding gather/backward are L2-coalesced.
@@ -362,18 +366,18 @@ class TiedNgramEmbedder(nn.Module):
             hit_vidx = all_vidx[hit_pos]
             sorted_vidx, sort_idx = torch.sort(hit_vidx)
             sorted_pos = hit_pos[sort_idx]
-            sorted_order = torch.div(sorted_pos, bt, rounding_mode="floor")
-            sorted_bt = sorted_pos - sorted_order * bt
+            sorted_len_idx = torch.div(sorted_pos, bt, rounding_mode="floor")
+            sorted_bt = sorted_pos - sorted_len_idx * bt
             split_pts = torch.searchsorted(sorted_vidx, self._tier_bounds).tolist()
 
-            # Compute order weights once via matmul (avoids 500k-way atomicAdd on [5] in bwd).
-            ow_all = torch.matmul(
-                F.one_hot(sorted_order, num_classes=self.max_ngram_order).to(
+            # Compute per-hit length weights once via matmul (avoids 500k-way atomicAdd on [L] in bwd).
+            lw_all = torch.matmul(
+                F.one_hot(sorted_len_idx, num_classes=self.max_ngram_length).to(
                     dtype=out_dtype
                 ),
-                ow,
+                lw,
             )
-            scale_all = self.idf_norm[sorted_vidx].to(dtype=out_dtype) * ow_all
+            scale_all = self.idf_norm[sorted_vidx].to(dtype=out_dtype) * lw_all
 
             # 3. Per-tier gather, project to token_dim, apply scaled LayerNorm, and scatter-add.
             for k, ((low_k, _high_k), proj) in enumerate(
@@ -437,6 +441,7 @@ class SequenceEncoder(nn.Module):
         init_seed: int = 0,
     ) -> None:
         super().__init__()
+        # Store dimensions and build the tied n-gram embedder.
         self.config = config
         self.vocab_size = int(vocab_size)
         self.token_dim = int(config.token_dim)
@@ -450,11 +455,12 @@ class SequenceEncoder(nn.Module):
             vocabulary_ngrams=vocabulary_ngrams,
             idf_values=idf_values,
             tier_specs=tier_specs,
-            max_ngram_order=config.max_ngram_order,
+            max_ngram_length=config.max_ngram_length,
             max_vocab_size=config.max_vocab_size,
             init_seed=init_seed,
         )
 
+        # Define directional scan, write-gate, document-query, and fusion normalization layers.
         self.proj_fwd = nn.Linear(self.token_dim, 2 * self.state_dim, bias=True)
         self.proj_bwd = nn.Linear(self.token_dim, 2 * self.state_dim, bias=True)
         self.write_gate_fwd = nn.Linear(self.token_dim, 1, bias=True)
@@ -466,17 +472,28 @@ class SequenceEncoder(nn.Module):
             torch.tensor(float(config.output_scale_init), dtype=torch.float32)
         )
 
+        # Initialize signed gate biases for log-spaced half-lives across state_dim channels.
         with torch.no_grad():
-            gate_bias = make_multitimescale_gate_bias(self.state_dim)
+            half_lives = torch.exp(
+                torch.linspace(
+                    math.log(DEFAULT_MIN_HALF_LIFE),
+                    math.log(DEFAULT_MAX_HALF_LIFE),
+                    steps=self.state_dim,
+                    dtype=torch.float32,
+                )
+            )
+            gate_bias = torch.atanh(
+                torch.pow(2.0, -1.0 / half_lives).clamp(min=1e-4, max=0.999)
+            )
             self.proj_fwd.bias[: self.state_dim].copy_(gate_bias)
             nn.init.zeros_(self.proj_fwd.bias[self.state_dim :])
             self.proj_bwd.bias[: self.state_dim].copy_(gate_bias)
             nn.init.zeros_(self.proj_bwd.bias[self.state_dim :])
 
-        self.max_ngram_order: int = self.tied_embedder.max_ngram_order
+        self.max_ngram_length: int = self.tied_embedder.max_ngram_length
         self.lookup_table: SequenceLookupTable | None = None
 
-    def _with_lookup_table(
+    def with_lookup_table(
         self, lookup_table: SequenceLookupTable | None
     ) -> SequenceEncoder:
         """Return a shallow view sharing all submodules/parameters with a different ``lookup_table``."""
@@ -488,7 +505,7 @@ class SequenceEncoder(nn.Module):
         clone.state_dim = self.state_dim
         clone.output_dim = self.output_dim
         clone.max_tokens = self.max_tokens
-        clone.max_ngram_order = self.max_ngram_order
+        clone.max_ngram_length = self.max_ngram_length
         clone.tied_embedder = self.tied_embedder
         clone.proj_fwd = self.proj_fwd
         clone.proj_bwd = self.proj_bwd
@@ -608,13 +625,13 @@ class SequenceEncoder(nn.Module):
         )
         oov_row = F.linear(oov_ln, w_all).squeeze(0)  # [5*D + 2]
 
-        # 3. Compute per-vocab-row IDF * order_weight scale factors.
-        orders = te.ngram_orders.detach().cpu().numpy()
-        order_w = _cpu_f32(te.order_weights).numpy()
+        # 3. Compute per-vocab-row IDF * ngram_length_weight scale factors.
+        ngram_lengths = te.ngram_lengths.detach().cpu().numpy()
+        length_w = _cpu_f32(te.ngram_length_weights).numpy()
         idf_norm = _cpu_f32(te.idf_norm).numpy()
         row_scale_np = np.zeros(total_vocab, dtype=np.float32)
-        for order_idx in range(1, te.max_ngram_order + 1):
-            row_scale_np[orders == order_idx] = order_w[order_idx - 1]
+        for ngram_len in range(1, te.max_ngram_length + 1):
+            row_scale_np[ngram_lengths == ngram_len] = length_w[ngram_len - 1]
         row_scale_np *= idf_norm
         row_scale = torch.from_numpy(row_scale_np)
 
@@ -679,6 +696,7 @@ class SequenceEncoder(nn.Module):
         embedding_bag: TieredEmbeddingBag,
     ) -> torch.Tensor:
         """Exact PyTorch (+ lazy Triton on CUDA) forward returning normalized `[B, 2*D]`."""
+        # Handle empty batches without launching downstream kernels.
         bsz, seq_len = token_ids.shape
         if bsz == 0 or seq_len == 0:
             zeros = torch.zeros(
@@ -688,10 +706,9 @@ class SequenceEncoder(nn.Module):
             )
             return self._normalize_output(zeros)
 
+        # Build valid-position mask and compute tied n-gram embeddings (padded positions are exact zeros).
         positions = torch.arange(seq_len, device=token_ids.device).unsqueeze(0)
         mask = positions < lengths.unsqueeze(1)
-
-        # TiedNgramEmbedder guarantees padded (~mask) positions are exact zeros.
         x = self.tied_embedder(token_ids, mask, embedding_bag)
         x_proj = (
             x
@@ -722,6 +739,7 @@ class SequenceEncoder(nn.Module):
         w_all = torch.cat(w_parts, dim=0)
         b_all = torch.cat(b_parts, dim=0)
         proj_packed = F.linear(x_proj, w_all, b_all)
+
         # Exact mean-token document-query pooling fused directly into the bidirectional scan.
         doc_len = lengths.clamp(min=1).unsqueeze(-1).float()
         x_mean = x.sum(dim=1, dtype=torch.float32) / doc_len
@@ -742,6 +760,7 @@ class SequenceEncoder(nn.Module):
         native_featurizer: NativeFeaturizer | None = None,
     ) -> torch.Tensor:
         """Run sequence encoding from ragged CPU token arrays, using the Rust kernel when ``lookup_table`` is built."""
+        # Fast CPU eval path: dispatch directly to the lookup-table Rust kernel (no token-level matmuls).
         device = embedding_bag.device
         table = self.lookup_table
         if (
@@ -749,7 +768,7 @@ class SequenceEncoder(nn.Module):
             and device.type == "cpu"
             and not self.training
             and not torch.is_grad_enabled()
-            and (native_featurizer is not None or self.max_ngram_order == 1)
+            and (native_featurizer is not None or self.max_ngram_length == 1)
         ):
             u_np = sequence_encoder_cpu(
                 native_featurizer,
@@ -762,7 +781,7 @@ class SequenceEncoder(nn.Module):
                 table.proj_bias,
                 table.oov_row,
                 self.state_dim,
-                self.max_ngram_order,
+                self.max_ngram_length,
                 self.max_tokens,
                 0,
                 self.tied_embedder.total_vocab,

@@ -732,7 +732,7 @@ class SparseToDenseNetwork(nn.Module):
                 if embedding_bag.is_quantized and embedding_bag.device.type == "cpu"
                 else None
             )
-            new_seq = self.sequence_encoder._with_lookup_table(table)
+            new_seq = self.sequence_encoder.with_lookup_table(table)
         clone = self._shallow_replace(
             embedding_bag=embedding_bag,
             sequence_encoder=new_seq,
@@ -747,7 +747,7 @@ class SparseToDenseNetwork(nn.Module):
             return self._shallow_replace()
         table = self.sequence_encoder.compute_inference_lookup_table(self.embedding_bag)
         clone = self._shallow_replace(
-            sequence_encoder=self.sequence_encoder._with_lookup_table(table),
+            sequence_encoder=self.sequence_encoder.with_lookup_table(table),
         )
         clone.eval()
         return clone
@@ -757,7 +757,7 @@ class SparseToDenseNetwork(nn.Module):
         if self.sequence_encoder is None:
             return self._shallow_replace()
         return self._shallow_replace(
-            sequence_encoder=self.sequence_encoder._with_lookup_table(None),
+            sequence_encoder=self.sequence_encoder.with_lookup_table(None),
         )
 
     def with_quantized_embedding_bag(self) -> SparseToDenseNetwork:

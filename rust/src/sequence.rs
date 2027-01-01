@@ -206,9 +206,9 @@ fn axpy_simd<S: Simd>(simd: S, h_acc: &mut [f32], h: &[f32], w: f32) {
 
 struct SequenceScratch {
     uni_local: Vec<i32>,
-    ho_vidx: Vec<i32>,
-    ho_offsets: Vec<u32>,
-    ho_hits: Vec<u32>,
+    multigram_vidx: Vec<i32>,
+    multigram_offsets: Vec<u32>,
+    multigram_hits: Vec<u32>,
     q_doc: Vec<f32>,
     row_dir: Vec<f32>,
     h: Vec<f32>,
@@ -217,7 +217,7 @@ struct SequenceScratch {
 
 struct DocKernel<'a> {
     vocab: Option<&'a VocabTable>,
-    max_ngram_length: usize,
+    vocab_max_ngram_length: usize,
     toks: &'a [u32],
     unigram_vidx: &'a [i32],
     qtable: &'a [u8],
@@ -229,7 +229,7 @@ struct DocKernel<'a> {
     row_width: usize,
     qtable_rows: usize,
     min_vidx: usize,
-    max_ngram_order: usize,
+    max_ngram_length: usize,
     scratch: &'a mut SequenceScratch,
     dst: &'a mut [f32],
 }
@@ -247,29 +247,29 @@ impl WithSimd for DocKernel<'_> {
         let q_col_offset = 4 * d + 2;
         let vocab_size_uni = self.unigram_vidx.len();
 
-        let eff_order = if self.max_ngram_order == 0 {
-            self.max_ngram_length
+        let eff_max_len = if self.max_ngram_length == 0 {
+            self.vocab_max_ngram_length
         } else {
-            self.max_ngram_order.min(self.max_ngram_length)
+            self.max_ngram_length.min(self.vocab_max_ngram_length)
         };
-        let ho_stride = eff_order.saturating_sub(1);
-        let use_ho = ho_stride > 0 && self.vocab.is_some();
-        if use_ho {
-            let need = len * ho_stride;
-            if self.scratch.ho_vidx.len() < need {
-                self.scratch.ho_vidx.resize(need, -1i32);
+        let multigram_stride = eff_max_len.saturating_sub(1);
+        let use_multigrams = multigram_stride > 0 && self.vocab.is_some();
+        if use_multigrams {
+            let need = len * multigram_stride;
+            if self.scratch.multigram_vidx.len() < need {
+                self.scratch.multigram_vidx.resize(need, -1i32);
             }
             if let Some(vt) = self.vocab {
                 vt.scan_positional_ngrams_all(
                     self.toks,
-                    self.max_ngram_length,
-                    eff_order,
-                    &mut self.scratch.ho_vidx[..need],
+                    self.vocab_max_ngram_length,
+                    eff_max_len,
+                    &mut self.scratch.multigram_vidx[..need],
                 );
             }
         }
 
-        // Pre-resolve unigram and higher-order local row indices once before the 3 passes.
+        // Pre-resolve unigram and multi-token n-gram local row indices once before the 3 passes.
         if self.scratch.uni_local.len() < len {
             self.scratch.uni_local.resize(len, -1i32);
         }
@@ -285,41 +285,41 @@ impl WithSimd for DocKernel<'_> {
                 resolve_local_row(raw, min_vidx, qtable_rows).map_or(-1, |local| local as i32);
         }
 
-        if use_ho {
-            self.scratch.ho_offsets.clear();
-            self.scratch.ho_offsets.reserve(len + 1);
-            self.scratch.ho_hits.clear();
-            self.scratch.ho_offsets.push(0);
+        if use_multigrams {
+            self.scratch.multigram_offsets.clear();
+            self.scratch.multigram_offsets.reserve(len + 1);
+            self.scratch.multigram_hits.clear();
+            self.scratch.multigram_offsets.push(0);
             for pos in 0..len {
-                let base_ho = pos * ho_stride;
-                for ord in 0..ho_stride {
-                    let raw = self.scratch.ho_vidx[base_ho + ord];
+                let base_mg = pos * multigram_stride;
+                for len_idx in 0..multigram_stride {
+                    let raw = self.scratch.multigram_vidx[base_mg + len_idx];
                     if let Some(local) = resolve_local_row(raw, min_vidx, qtable_rows) {
-                        self.scratch.ho_hits.push(local as u32);
+                        self.scratch.multigram_hits.push(local as u32);
                     }
                 }
                 self.scratch
-                    .ho_offsets
-                    .push(self.scratch.ho_hits.len() as u32);
+                    .multigram_offsets
+                    .push(self.scratch.multigram_hits.len() as u32);
             }
         }
 
         // Pass 0: exact mean-token document-query vector q_doc = normalize(sum_t W_q x_t) / sqrt(D).
-        // Iterate ho_hits linearly first, then uni_local in reverse so pos=0 stays hot in L2 for Pass 1.
+        // Iterate multigram_hits linearly first, then uni_local in reverse so pos=0 stays hot in L2 for Pass 1.
         let q_doc = &mut self.scratch.q_doc;
         q_doc.fill(0.0);
         let oov_q = &self.oov_row[q_col_offset..row_width];
         let mut q_bias_acc = 0.0f32;
-        if use_ho {
-            let ho_hits = &self.scratch.ho_hits;
-            let n_hits = ho_hits.len();
+        if use_multigrams {
+            let multigram_hits = &self.scratch.multigram_hits;
+            let n_hits = multigram_hits.len();
             for i in 0..n_hits {
                 if i + PREFETCH_AHEAD_Q < n_hits {
-                    let next_l = ho_hits[i + PREFETCH_AHEAD_Q] as usize;
+                    let next_l = multigram_hits[i + PREFETCH_AHEAD_Q] as usize;
                     let off = next_l * row_width + q_col_offset;
                     prefetch_span(self.qtable.as_ptr().wrapping_add(off), d);
                 }
-                let local = ho_hits[i] as usize;
+                let local = multigram_hits[i] as usize;
                 let base = local * row_width + q_col_offset;
                 accum_u8_scaled_simd(
                     simd,
@@ -369,8 +369,8 @@ impl WithSimd for DocKernel<'_> {
         let row_dir = &mut self.scratch.row_dir;
         let h = &mut self.scratch.h;
         let h_acc = &mut self.scratch.h_acc;
-        let ho_offsets = &self.scratch.ho_offsets;
-        let ho_hits = &self.scratch.ho_hits;
+        let multigram_offsets = &self.scratch.multigram_offsets;
+        let multigram_hits = &self.scratch.multigram_hits;
 
         for dir in 0..2usize {
             // Row layout: [0..2D]=ab_fwd, [2D]=r_fwd, [2D+1..4D+1]=ab_bwd, [4D+1]=r_bwd, [4D+2..5D+2]=q_doc.
@@ -430,10 +430,10 @@ impl WithSimd for DocKernel<'_> {
                     r_logit += oov_r;
                 }
 
-                if use_ho {
-                    let hs = ho_offsets[pos] as usize;
-                    let he = ho_offsets[pos + 1] as usize;
-                    for &ng_u32 in &ho_hits[hs..he] {
+                if use_multigrams {
+                    let hs = multigram_offsets[pos] as usize;
+                    let he = multigram_offsets[pos + 1] as usize;
+                    for &ng_u32 in &multigram_hits[hs..he] {
                         let local = ng_u32 as usize;
                         let s = self.scales[local];
                         let b = self.biases[local];
@@ -505,7 +505,7 @@ impl WithSimd for DocKernel<'_> {
 #[allow(clippy::too_many_arguments)]
 pub fn sequence_encoder_ragged(
     vocab: Option<&VocabTable>,
-    max_ngram_length: usize,
+    vocab_max_ngram_length: usize,
     total_vocab: usize,
     flat_tokens: &[u32],
     doc_offsets: &[i64],
@@ -516,7 +516,7 @@ pub fn sequence_encoder_ragged(
     proj_bias: &[f32],
     oov_row: &[f32],
     state_dim: usize,
-    max_ngram_order: usize,
+    max_ngram_length: usize,
     max_tokens: Option<usize>,
     num_threads: usize,
 ) -> Result<Vec<f32>, String> {
@@ -577,9 +577,9 @@ pub fn sequence_encoder_ragged(
 
     let make_scratch = || SequenceScratch {
         uni_local: Vec::new(),
-        ho_vidx: Vec::new(),
-        ho_offsets: Vec::new(),
-        ho_hits: Vec::new(),
+        multigram_vidx: Vec::new(),
+        multigram_offsets: Vec::new(),
+        multigram_hits: Vec::new(),
         q_doc: vec![0.0f32; d],
         row_dir: vec![0.0f32; 2 * d],
         h: vec![0.0f32; d],
@@ -600,7 +600,7 @@ pub fn sequence_encoder_ragged(
         let toks = &flat_tokens[raw_start..raw_start + len];
         arch.dispatch(DocKernel {
             vocab,
-            max_ngram_length,
+            vocab_max_ngram_length,
             toks,
             unigram_vidx,
             qtable,
@@ -612,7 +612,7 @@ pub fn sequence_encoder_ragged(
             row_width,
             qtable_rows,
             min_vidx,
-            max_ngram_order,
+            max_ngram_length,
             scratch,
             dst,
         });

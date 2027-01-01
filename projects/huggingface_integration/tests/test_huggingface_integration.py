@@ -200,7 +200,7 @@ def test_huggingface_wrapper_supports_sequence_encoder_hybrid_v5_checkpoint(
         mlp_dims=(16, 6),
         dense_layer_init_seed=19,
         sequence_encoder_config=SequenceEncoderConfig(
-            token_dim=8, state_dim=8, max_ngram_order=3, max_tokens=32
+            token_dim=8, state_dim=8, max_ngram_length=3, max_tokens=32
         ),
     )
     model = model.eval().with_sequence_lookup_table()

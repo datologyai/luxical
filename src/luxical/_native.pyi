@@ -141,7 +141,7 @@ def sequence_encoder_cpu(
     proj_bias: NDArray[np.float32],
     oov_row: NDArray[np.float32],
     state_dim: int,
-    max_ngram_order: int = 0,
+    max_ngram_length: int = 0,
     max_tokens: int | None = None,
     num_threads: int = 0,
     total_vocab: int | None = None,
