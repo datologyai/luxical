@@ -44,7 +44,6 @@ class ManyParquetFileDataset:
         pq_paths: Sequence[str] | Sequence[Path],
         *,
         download_file: Callable[[str, str], object] | None = None,
-        count_rows: bool = True,
         max_workers: int = DEFAULT_METADATA_WORKERS,
     ) -> None:
         if len(pq_paths) == 0:
@@ -57,11 +56,6 @@ class ManyParquetFileDataset:
             download_file if download_file is not None else download_file_to_local
         )
         self._log_id = hashlib.sha256(str(self.pq_paths).encode()).hexdigest()[:4]
-        self._rows_counted = count_rows
-        self.row_counts: list[int] = []
-
-        if not count_rows:
-            return
 
         # Count rows per shard from Parquet footers in parallel. For object-store URIs
         # with obstore installed, a single suffix range GET fetches the footer in 1 RPC
@@ -116,10 +110,6 @@ class ManyParquetFileDataset:
         )
 
     def __len__(self) -> int:
-        if not self._rows_counted:
-            raise RuntimeError(
-                "Row counts were not computed (initialized with count_rows=False)."
-            )
         return sum(self.row_counts)
 
     def iter_staged_files(
@@ -205,12 +195,7 @@ def iter_staged_file_tuples(
             raise ValueError(
                 f"Datasets must have the same number of shards: {n_files} vs {len(ds.pq_paths)}"
             )
-        if (
-            require_matching_row_counts
-            and datasets[0]._rows_counted
-            and ds._rows_counted
-            and datasets[0].row_counts != ds.row_counts
-        ):
+        if require_matching_row_counts and datasets[0].row_counts != ds.row_counts:
             raise ValueError(
                 f"Dataset shard row counts differ: {datasets[0].row_counts} vs {ds.row_counts}"
             )

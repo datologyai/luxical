@@ -58,16 +58,6 @@ def test_local_dataset_row_counts_columns_and_deterministic_shuffle(
     assert set(s1) == set(shards)
 
 
-def test_count_rows_false_skips_metadata_and_guards_len(tmp_path: Path) -> None:
-    shard = tmp_path / "only.parquet"
-    _write_shard(shard, [1, 2, 3])
-    ds = ManyParquetFileDataset([shard], count_rows=False)
-    assert ds.row_counts == []
-    with pytest.raises(RuntimeError, match="count_rows=False"):
-        len(ds)
-    assert list(ds.iter_staged_files()) == [(str(shard), shard)]
-
-
 def test_remote_memory_staging_cleans_up_temp_files_and_supports_custom_downloader(
     tmp_path: Path,
 ) -> None:
