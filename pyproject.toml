@@ -34,6 +34,9 @@ dependencies = [
 sklearn = [
     "scikit-learn>=1.7.0",
 ]
+obstore = [
+    "obstore>=0.12.1",
+]
 
 [build-system]
 requires = ["maturin>=1.8,<2.0"]
@@ -56,6 +59,7 @@ members = [
 [dependency-groups]
 dev = [
     "maturin>=1.9.3",
+    "obstore>=0.12.1",
     "pyright>=1.1.407",
     "pytest>=8.4.0",
     "ruff>=0.14.4",
