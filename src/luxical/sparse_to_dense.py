@@ -372,9 +372,12 @@ class SparseTieredEmbeddingBag(nn.Module):
 
     def quantize_uint8(self) -> QuantizedSparseTieredEmbeddingBag:
         """Return an inference-only asymmetric ``uint8`` copy of this embedding bag."""
+        quantized = [quantize_rows_asymmetric_u8(w.detach()) for w in self.tier_weights]
         return QuantizedSparseTieredEmbeddingBag(
-            tier_layers=[w.detach().T for w in self.tier_weights],
+            tier_layers=[q.T for q, _, _ in quantized],
             embedding_tiers=self.tier_specs,
+            tier_scales=[s for _, s, _ in quantized],
+            tier_biases=[b for _, _, b in quantized],
         )
 
     def dequantize(
@@ -429,17 +432,14 @@ class QuantizedSparseTieredEmbeddingBag(nn.Module):
         tier_layers: Sequence[torch.Tensor],
         embedding_tiers: Sequence[EmbeddingTierSpec],
         *,
-        tier_scales: Sequence[torch.Tensor] | None = None,
-        tier_biases: Sequence[torch.Tensor] | None = None,
+        tier_scales: Sequence[torch.Tensor],
+        tier_biases: Sequence[torch.Tensor],
     ) -> None:
-        if (tier_scales is None) != (tier_biases is None):
-            raise ValueError(
-                "tier_scales and tier_biases must either both be provided or both be None."
-            )
-        if tier_scales is not None and len(tier_scales) != len(embedding_tiers):
-            raise ValueError(
-                "tier_scales and tier_biases must match embedding_tiers in length."
-            )
+        if len(tier_scales) != len(embedding_tiers) or len(tier_biases) != len(
+            embedding_tiers
+        ):
+            msg = "tier_scales and tier_biases must match embedding_tiers in length."
+            raise ValueError(msg)
         super().__init__()
         specs, col_slices, num_embeddings, output_dim = _validate_tier_layers(
             tier_layers, embedding_tiers
@@ -448,41 +448,56 @@ class QuantizedSparseTieredEmbeddingBag(nn.Module):
         self._col_slices: tuple[tuple[int, int], ...] = col_slices
         self._num_embeddings = num_embeddings
         self._output_dim = output_dim
-        # Quantize float tiers on the fly, or validate and clone pre-quantized uint8 buffers.
+
+        # Validate and clone pre-quantized uint8 buffers into owned contiguous storage.
         tier_modules: list[_QuantizedTier] = []
         for t, (layer, spec) in enumerate(
             zip(tier_layers, self.tier_specs, strict=True)
         ):
-            transposed = layer.T
-            if tier_scales is None or tier_biases is None:
-                qweight, scales, biases = quantize_rows_asymmetric_u8(transposed)
-            else:
-                if layer.dtype != torch.uint8:
-                    msg = f"Pre-quantized tier {t} weight must have dtype uint8, got {layer.dtype}."
-                    raise ValueError(msg)
-                qweight = transposed.contiguous().clone()
-                scales = (
-                    tier_scales[t]
-                    .detach()
-                    .to(device=qweight.device, dtype=torch.float32)
+            if layer.dtype != torch.uint8:
+                msg = f"Quantized tier {t} weight must have dtype uint8, got {layer.dtype}."
+                raise ValueError(msg)
+            qweight = layer.T.contiguous().clone()
+            scales = (
+                tier_scales[t]
+                .detach()
+                .to(device=qweight.device, dtype=torch.float32)
+                .contiguous()
+                .clone()
+            )
+            biases = (
+                tier_biases[t]
+                .detach()
+                .to(device=qweight.device, dtype=torch.float32)
+                .contiguous()
+                .clone()
+            )
+            expected_shape = (spec.vocab_size,)
+            if scales.shape != expected_shape or biases.shape != expected_shape:
+                msg = (
+                    f"Tier {t} scale/bias shape must be {expected_shape}, "
+                    f"got {tuple(scales.shape)} and {tuple(biases.shape)}."
                 )
-                biases = (
-                    tier_biases[t]
-                    .detach()
-                    .to(device=qweight.device, dtype=torch.float32)
-                )
-                scales = scales.contiguous().clone()
-                biases = biases.contiguous().clone()
-                expected_shape = (spec.vocab_size,)
-                if scales.shape != expected_shape or biases.shape != expected_shape:
-                    msg = (
-                        f"Tier {t} scale/bias shape must be {expected_shape}, "
-                        f"got {tuple(scales.shape)} and {tuple(biases.shape)}."
-                    )
-                    raise ValueError(msg)
+                raise ValueError(msg)
             tier_modules.append(_QuantizedTier(qweight, scales, biases))
         self._tiers = nn.ModuleList(tier_modules)
         self.training = False
+
+    @classmethod
+    def from_float_tiers(
+        cls,
+        tier_layers: Sequence[torch.Tensor],
+        embedding_tiers: Sequence[EmbeddingTierSpec],
+    ) -> QuantizedSparseTieredEmbeddingBag:
+        """Quantize floating-point ``(embedding_dim, vocab_size)`` tier layers to asymmetric ``uint8``."""
+        _validate_tier_layers(tier_layers, embedding_tiers)
+        quantized = [quantize_rows_asymmetric_u8(layer.T) for layer in tier_layers]
+        return cls(
+            tier_layers=[q.T for q, _, _ in quantized],
+            embedding_tiers=embedding_tiers,
+            tier_scales=[s for _, s, _ in quantized],
+            tier_biases=[b for _, _, b in quantized],
+        )
 
     @property
     def tiers(self) -> tuple[_QuantizedTier, ...]:
@@ -615,18 +630,25 @@ class SparseToDenseNetwork(nn.Module):
             )
 
         torch_tier_layers = _as_2d_torch_layers(tier_layers)
-        quantized = embedding_bag_dtype == torch.uint8 or tier_scales is not None
-        if quantized and embedding_bag_dtype not in (None, torch.uint8):
-            raise ValueError(
-                f"Cannot pass pre-quantized tier_scales/tier_biases with embedding_bag_dtype={embedding_bag_dtype}."
-            )
+        if (tier_scales is None) != (tier_biases is None):
+            msg = "tier_scales and tier_biases must either both be provided or both be None."
+            raise ValueError(msg)
+        has_prequantized = tier_scales is not None and tier_biases is not None
+        if has_prequantized and embedding_bag_dtype not in (None, torch.uint8):
+            msg = f"Cannot pass pre-quantized tier_scales/tier_biases with embedding_bag_dtype={embedding_bag_dtype}."
+            raise ValueError(msg)
         self.embedding_bag: TieredEmbeddingBag
-        if quantized:
+        if tier_scales is not None and tier_biases is not None:
             self.embedding_bag = QuantizedSparseTieredEmbeddingBag(
                 tier_layers=torch_tier_layers,
                 embedding_tiers=embedding_tiers,
                 tier_scales=tier_scales,
                 tier_biases=tier_biases,
+            )
+        elif embedding_bag_dtype == torch.uint8:
+            self.embedding_bag = QuantizedSparseTieredEmbeddingBag.from_float_tiers(
+                tier_layers=torch_tier_layers,
+                embedding_tiers=embedding_tiers,
             )
         else:
             self.embedding_bag = SparseTieredEmbeddingBag(
