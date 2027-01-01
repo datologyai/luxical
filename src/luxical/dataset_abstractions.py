@@ -32,9 +32,6 @@ DEFAULT_PREFETCH_SHARDS = 1
 DEFAULT_DOWNLOAD_CHUNK_BYTES = 8 * 1024 * 1024
 DEFAULT_FOOTER_PREFETCH_BYTES = 64 * 1024
 
-_OBJECT_STORE_SCHEMES = frozenset(
-    {"s3", "s3a", "gs", "gcs", "az", "abfs", "abfss", "http", "https"}
-)
 _OBSTORE_CACHE_LOCK = threading.Lock()
 _OBSTORE_CACHE: dict[str, Any] = {}
 
@@ -336,14 +333,18 @@ def _as_local_path(path: str) -> Path | None:
 
 def _resolve_obstore(uri: str) -> tuple[Any, Any, str] | None:
     parsed = urlsplit(uri)
-    scheme = parsed.scheme.lower()
-    if scheme not in _OBJECT_STORE_SCHEMES or not parsed.netloc:
+    if not parsed.scheme or not parsed.netloc:
         return None
     try:
         import obstore
     except ImportError:
         return None
-    bucket_url = f"{scheme}://{parsed.netloc}"
+    try:
+        if obstore.parse_scheme(uri) == "local":
+            return None
+    except (ValueError, obstore.exceptions.GenericError):
+        return None
+    bucket_url = f"{parsed.scheme}://{parsed.netloc}"
     with _OBSTORE_CACHE_LOCK:
         store = _OBSTORE_CACHE.get(bucket_url)
         if store is None:
