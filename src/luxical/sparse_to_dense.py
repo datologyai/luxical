@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
@@ -319,11 +319,10 @@ class SparseTieredEmbeddingBag(nn.Module):
     ) -> None:
         assert weight_dtype != torch.uint8
         super().__init__()
-        specs, col_slices, num_embeddings, output_dim = _validate_tier_layers(
+        specs, num_embeddings, output_dim = _validate_tier_layers(
             tier_layers, embedding_tiers
         )
         self.tier_specs: tuple[EmbeddingTierSpec, ...] = specs
-        self._col_slices: tuple[tuple[int, int], ...] = col_slices
         self._num_embeddings = num_embeddings
         self._output_dim = output_dim
         # Copy each tier into owned contiguous (vocab_size, embedding_dim) storage.
@@ -381,36 +380,24 @@ class SparseTieredEmbeddingBag(nn.Module):
             weight_dtype=dtype,
         )
 
-    def _forward_tier(
-        self,
-        tier_index: int,
-        batch_size: int,
-        tier_batch: TierCsrBatch,
-        spec: EmbeddingTierSpec,
-    ) -> torch.Tensor:
-        weight = self.tier_weights[tier_index]
-        _validate_tier_batch(weight.device, tier_batch, spec)
-        out = F.embedding_bag(
-            tier_batch.indices,
-            weight,
-            tier_batch.offsets,
-            mode="sum",
-            per_sample_weights=tier_batch.values.to(dtype=weight.dtype),
-            include_last_offset=True,
-        )
-        return out.view(batch_size, spec.output_dim)
-
     def forward(self, batch: ShardedCsrBatch) -> torch.Tensor:
-        return _forward_tiered_bag(
-            batch,
-            self.tier_specs,
-            self._col_slices,
-            self._num_embeddings,
-            self._output_dim,
-            self.weight_dtype,
-            self.device,
-            self._forward_tier,
-        )
+        assert batch.vocab_size == self._num_embeddings
+        assert len(batch.tiers) == len(self.tier_specs)
+        parts: list[torch.Tensor] = []
+        for weight, tier_batch, spec in zip(
+            self.tier_weights, batch.tiers, self.tier_specs, strict=True
+        ):
+            _validate_tier_batch(weight.device, tier_batch, spec)
+            out = F.embedding_bag(
+                tier_batch.indices,
+                weight,
+                tier_batch.offsets,
+                mode="sum",
+                per_sample_weights=tier_batch.values.to(dtype=weight.dtype),
+                include_last_offset=True,
+            )
+            parts.append(out.view(batch.batch_size, spec.output_dim))
+        return parts[0] if len(parts) == 1 else torch.cat(parts, dim=1)
 
 
 class QuantizedSparseTieredEmbeddingBag(nn.Module):
@@ -429,11 +416,10 @@ class QuantizedSparseTieredEmbeddingBag(nn.Module):
         assert len(tier_scales) == len(embedding_tiers)
         assert len(tier_biases) == len(embedding_tiers)
         super().__init__()
-        specs, col_slices, num_embeddings, output_dim = _validate_tier_layers(
+        specs, num_embeddings, output_dim = _validate_tier_layers(
             tier_layers, embedding_tiers
         )
         self.tier_specs: tuple[EmbeddingTierSpec, ...] = specs
-        self._col_slices: tuple[tuple[int, int], ...] = col_slices
         self._num_embeddings = num_embeddings
         self._output_dim = output_dim
 
@@ -534,54 +520,44 @@ class QuantizedSparseTieredEmbeddingBag(nn.Module):
             weight_dtype=dtype,
         )
 
-    def _forward_tier(
-        self,
-        tier_index: int,
-        batch_size: int,
-        tier_batch: TierCsrBatch,
-        spec: EmbeddingTierSpec,
-    ) -> torch.Tensor:
-        tier = self.tiers[tier_index]
-        _validate_tier_batch(tier.qweight.device, tier_batch, spec)
-        if tier_batch.values.requires_grad:
-            raise RuntimeError(
-                "QuantizedSparseTieredEmbeddingBag does not support autograd."
-            )
-        if tier.qweight.device.type == "cpu":
-            out_np = embedding_bag_u8_cpu(
-                tier.qweight.contiguous().numpy(),
-                tier.scales.contiguous().numpy(),
-                tier.biases.contiguous().numpy(),
-                tier_batch.indices.contiguous().numpy(),
-                tier_batch.offsets.contiguous().numpy(),
-                tier_batch.values.contiguous().numpy(),
-            )
-            return torch.from_numpy(out_np).view(batch_size, spec.output_dim)
-        if tier.qweight.device.type == "cuda":
-            out = embedding_bag_u8_cuda(
-                tier.qweight,
-                tier.scales,
-                tier.biases,
-                tier_batch.indices,
-                tier_batch.offsets,
-                tier_batch.values,
-            )
-            return out.view(batch_size, spec.output_dim)
-        raise NotImplementedError(
-            f"Quantized uint8 EmbeddingBag is supported on CPU and CUDA only, got {tier.qweight.device}."
-        )
-
     def forward(self, batch: ShardedCsrBatch) -> torch.Tensor:
-        return _forward_tiered_bag(
-            batch,
-            self.tier_specs,
-            self._col_slices,
-            self._num_embeddings,
-            self._output_dim,
-            torch.float32,
-            self.device,
-            self._forward_tier,
-        )
+        assert batch.vocab_size == self._num_embeddings
+        assert len(batch.tiers) == len(self.tier_specs)
+        device = self.device
+        if device.type not in ("cpu", "cuda"):
+            raise NotImplementedError(
+                f"Quantized uint8 EmbeddingBag is supported on CPU and CUDA only, got {device}."
+            )
+        parts: list[torch.Tensor] = []
+        for tier, tier_batch, spec in zip(
+            self.tiers, batch.tiers, self.tier_specs, strict=True
+        ):
+            _validate_tier_batch(device, tier_batch, spec)
+            if tier_batch.values.requires_grad:
+                raise RuntimeError(
+                    "QuantizedSparseTieredEmbeddingBag does not support autograd."
+                )
+            if device.type == "cpu":
+                out_np = embedding_bag_u8_cpu(
+                    tier.qweight.contiguous().numpy(),
+                    tier.scales.contiguous().numpy(),
+                    tier.biases.contiguous().numpy(),
+                    tier_batch.indices.contiguous().numpy(),
+                    tier_batch.offsets.contiguous().numpy(),
+                    tier_batch.values.contiguous().numpy(),
+                )
+                out = torch.from_numpy(out_np)
+            else:
+                out = embedding_bag_u8_cuda(
+                    tier.qweight,
+                    tier.scales,
+                    tier.biases,
+                    tier_batch.indices,
+                    tier_batch.offsets,
+                    tier_batch.values,
+                )
+            parts.append(out.view(batch.batch_size, spec.output_dim))
+        return parts[0] if len(parts) == 1 else torch.cat(parts, dim=1)
 
 
 class SparseToDenseNetwork(nn.Module):
@@ -754,17 +730,16 @@ def _as_2d_torch_layers(
 def _validate_tier_layers(
     tier_layers: Sequence[torch.Tensor],
     embedding_tiers: Sequence[EmbeddingTierSpec],
-) -> tuple[tuple[EmbeddingTierSpec, ...], tuple[tuple[int, int], ...], int, int]:
+) -> tuple[tuple[EmbeddingTierSpec, ...], int, int]:
     assert embedding_tiers and len(tier_layers) == len(embedding_tiers)
     specs = tuple(embedding_tiers)
     for layer, spec in zip(tier_layers, specs, strict=True):
         assert layer.shape == (spec.embedding_dim, spec.vocab_size)
-    col_slices: list[tuple[int, int]] = []
-    cursor = 0
-    for spec in specs:
-        col_slices.append((cursor, cursor + spec.output_dim))
-        cursor += spec.output_dim
-    return specs, tuple(col_slices), sum(s.vocab_size for s in specs), cursor
+    return (
+        specs,
+        sum(s.vocab_size for s in specs),
+        sum(s.output_dim for s in specs),
+    )
 
 
 def _validate_tier_batch(
@@ -775,25 +750,3 @@ def _validate_tier_batch(
     assert tier_batch.vocab_size == spec.vocab_size
     assert tier_batch.num_shards == spec.num_shards
     assert tier_batch.device == device
-
-
-def _forward_tiered_bag(
-    batch: ShardedCsrBatch,
-    tier_specs: tuple[EmbeddingTierSpec, ...],
-    col_slices: tuple[tuple[int, int], ...],
-    num_embeddings: int,
-    output_dim: int,
-    out_dtype: torch.dtype,
-    device: torch.device,
-    forward_tier: Callable[[int, int, TierCsrBatch, EmbeddingTierSpec], torch.Tensor],
-) -> torch.Tensor:
-    assert batch.vocab_size == num_embeddings
-    assert len(batch.tiers) == len(tier_specs)
-    if len(tier_specs) == 1:
-        return forward_tier(0, batch.batch_size, batch.tiers[0], tier_specs[0])
-    out = torch.empty((batch.batch_size, output_dim), dtype=out_dtype, device=device)
-    for t, (tier_batch, spec, (c0, c1)) in enumerate(
-        zip(batch.tiers, tier_specs, col_slices, strict=True)
-    ):
-        out[:, c0:c1] = forward_tier(t, batch.batch_size, tier_batch, spec)
-    return out
