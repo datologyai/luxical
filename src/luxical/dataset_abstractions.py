@@ -26,10 +26,9 @@ class ManyParquetFileDataset:
         # Convert to list of strings.
         self.pq_paths = [str(p) for p in pq_paths]
         del pq_paths
+        self._log_id = hashlib.sha256(str(self.pq_paths).encode()).hexdigest()[:4]
 
-        logger.info(
-            f"Initializing dataset {self.hashed_id} from {self.pq_paths[0]}, ..."
-        )
+        logger.info(f"Initializing dataset {self._log_id} from {self.pq_paths[0]}, ...")
 
         # Determine the filesystem of the parquet files.
         if self.pq_paths[0].startswith("s3://"):
@@ -58,15 +57,11 @@ class ManyParquetFileDataset:
 
         # Announce completion of initialization.
         logger.info(
-            f"Dataset {self.hashed_id} initialized. Total row count: {len(self):,d}"
+            f"Dataset {self._log_id} initialized. Total row count: {len(self):,d}"
         )
 
     def __len__(self) -> int:
         return sum(self.row_counts)
-
-    @property
-    def hashed_id(self) -> str:
-        return hashlib.sha256(str(self.pq_paths).encode()).hexdigest()[:4]
 
     def stream_record_batches(
         self, max_batch_size: int = 4096, shuffle_files_with_seed: int | None = None
@@ -76,7 +71,7 @@ class ManyParquetFileDataset:
             idx = np.arange(len(self.pq_paths))
         else:
             logger.info(
-                f"Dataset {self.hashed_id} shuffling {len(self.pq_paths)} files with seed {shuffle_files_with_seed}."
+                f"Dataset {self._log_id} shuffling {len(self.pq_paths)} files with seed {shuffle_files_with_seed}."
             )
             rng = np.random.default_rng(seed=shuffle_files_with_seed)
             idx = rng.permutation(len(self.pq_paths))
@@ -96,7 +91,7 @@ class ManyParquetFileDataset:
                     mib_yielded = total_bytes_yielded / (1024 * 1024)
                     throughput = mib_yielded / elapsed_time
                     logger.debug(
-                        f"Dataset {self.hashed_id} yielding record batch. Average streaming throughput: {throughput:.2f} MiB/s"
+                        f"Dataset {self._log_id} yielding record batch. Average streaming throughput: {throughput:.2f} MiB/s"
                     )
 
                     # Yield the batch.

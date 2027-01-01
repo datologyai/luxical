@@ -26,6 +26,7 @@ class ArrowTokenizer:
         self,
         texts: TextInput,
         add_special_tokens: bool = True,
+        truncate_max_length: int | None = None,
     ) -> pa.LargeListArray: ...
 
 class NativeFeaturizer:
@@ -78,6 +79,12 @@ class SpaceSavingAccumulator:
         flat_tokens: NDArray[np.uint32],
         doc_offsets: NDArray[np.int64],
     ) -> None: ...
+    def update_texts(
+        self,
+        tokenizer: ArrowTokenizer,
+        texts: TextInput,
+        add_special_tokens: bool = False,
+    ) -> int: ...
     def finish(
         self,
     ) -> tuple[NDArray[np.uint32], NDArray[np.int64], int, int]: ...
@@ -98,3 +105,18 @@ def uniform_scalar_quantize_u8(
     emb_matrix: NDArray[np.float32],
     limit: float,
 ) -> NDArray[np.uint8]: ...
+def gather_sharded_rows(
+    offsets: NDArray[np.int64],
+    indices: NDArray[np.int64],
+    values: NDArray[np.float32],
+    row_indices: NDArray[np.int64],
+    num_shards: int,
+) -> tuple[NDArray[np.int64], NDArray[np.int64], NDArray[np.float32]]: ...
+def embedding_bag_u8_cpu(
+    qweight: NDArray[np.uint8],
+    scales: NDArray[np.float32],
+    biases: NDArray[np.float32],
+    indices: NDArray[np.int64],
+    offsets: NDArray[np.int64],
+    weights: NDArray[np.float32],
+) -> NDArray[np.float32]: ...

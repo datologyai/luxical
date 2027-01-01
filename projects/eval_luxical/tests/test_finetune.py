@@ -16,7 +16,6 @@ from embeval.finetune import (
     HEAD_CHECKPOINT_FILENAME,
     LARGE_FINETUNE_TRAIN_ROWS,
     FinetuneConfig,
-    _rows_sharded,
     _slice_sharded,
     cache_tfidf,
     default_finetune_config,
@@ -29,6 +28,8 @@ from embeval.finetune import (
     save_finetuned_checkpoint,
 )
 from embeval.small_nn_modeling import TrainConfig, build_two_layer_relu
+
+
 from embeval.tasks.binary_classification.eval import evaluate_binary_classification
 from embeval.tasks.multiclass_classification.eval import (
     evaluate_multiclass_classification,
@@ -39,9 +40,20 @@ from embeval.tasks.multilabel_classification.eval import (
 from luxical.checkpoints import _dense_layers_as_numpy, load_model
 from luxical.lexical_features import LexicalFeatureExtractor
 from luxical.model import LuxicalEmbeddingModel
-from luxical.sparse_to_dense import EmbeddingTierSpec, SparseToDenseNetwork
+from luxical.sparse_to_dense import (
+    EmbeddingTierSpec,
+    SparseTieredEmbeddingBag,
+    SparseToDenseNetwork,
+)
 from luxical.thermal import ThermalEmbeddingLayout
 from luxical.tokenization import ArrowTokenizer
+
+
+def _tier0_weight(embedder: LuxicalEmbeddingModel) -> torch.nn.Parameter:
+    bag = embedder.dense_projector.embedding_bag
+    assert isinstance(bag, SparseTieredEmbeddingBag)
+    return bag.tier_weights[0]
+
 
 _TOKENIZER_JSON = (
     '{"version":"1.0","truncation":null,"padding":null,"added_tokens":[],'
@@ -104,7 +116,8 @@ def _tiny_embedder(
 
 
 def _ngram_map(embedder: LuxicalEmbeddingModel) -> dict[int, int]:
-    keys, vals = embedder.lexical_feature_extractor.unpacked_ngram_map
+    keys = embedder.lexical_feature_extractor.ngram_keys
+    vals = embedder.lexical_feature_extractor.ngram_values
     return {int(key): int(val) for key, val in zip(keys, vals, strict=True)}
 
 
@@ -194,19 +207,19 @@ def test_finetune_trains_both_sides_and_reuses_tfidf(tmp_path: Path) -> None:
     idf_before = embedder.lexical_feature_extractor.idf_values.copy()
     ngrams_before = embedder.lexical_feature_extractor.vocabulary_ngrams.copy()
     ngram_map_before = _ngram_map(embedder)
-    projector_before = (
-        embedder.dense_projector.embedding_bag.tier_weights[0].detach().clone()
-    )
+    projector_before = _tier0_weight(embedder).detach().clone()
     fresh_head = build_two_layer_relu(None, input_dim=4, output_dim=1)
     calls = 0
-    original = LexicalFeatureExtractor.transform
+    original = LuxicalEmbeddingModel.featurize_texts_to_sharded_csr
 
-    def _count_transform(self, tokenized_documents):
+    def _count_featurize(self, texts):
         nonlocal calls
         calls += 1
-        return original(self, tokenized_documents)
+        return original(self, texts)
 
-    with patch.object(LexicalFeatureExtractor, "transform", _count_transform):
+    with patch.object(
+        LuxicalEmbeddingModel, "featurize_texts_to_sharded_csr", _count_featurize
+    ):
         result = finetune_binary_classification(
             embedder=embedder,
             train_texts=train_texts,
@@ -222,7 +235,7 @@ def test_finetune_trains_both_sides_and_reuses_tfidf(tmp_path: Path) -> None:
     assert calls == 3
     assert not torch.equal(
         projector_before,
-        embedder.dense_projector.embedding_bag.tier_weights[0].detach(),
+        _tier0_weight(embedder).detach(),
     )
     assert not torch.equal(
         fresh_head.layer1.weight, result.model.layer1.weight.detach().cpu()
@@ -343,7 +356,7 @@ def test_multiclass_and_multilabel_metric_keys_match(tmp_path: Path) -> None:
 
 def test_zero_bag_lr_trains_the_dense_tower_only() -> None:
     embedder = _tiny_embedder(output_dim=4, hidden_dim=3)
-    bag_before = embedder.dense_projector.embedding_bag.tier_weights[0].detach().clone()
+    bag_before = _tier0_weight(embedder).detach().clone()
     dense_before = embedder.dense_projector.dense_layers[0].detach().clone()
     result = finetune_binary_classification(
         embedder=embedder,
@@ -359,14 +372,12 @@ def test_zero_bag_lr_trains_the_dense_tower_only() -> None:
             bag_lr=0.0,
         ),
     )
-    assert torch.equal(
-        bag_before, embedder.dense_projector.embedding_bag.tier_weights[0].detach()
-    )
+    assert torch.equal(bag_before, _tier0_weight(embedder).detach())
     assert not torch.equal(
         dense_before, embedder.dense_projector.dense_layers[0].detach()
     )
     assert result.evaluation.n_train == 4
-    assert bool(embedder.dense_projector.embedding_bag.tier_weights[0].requires_grad)
+    assert bool(_tier0_weight(embedder).requires_grad)
 
 
 def test_warm_start_requires_validation_split() -> None:
@@ -391,7 +402,7 @@ def test_warm_start_requires_validation_split() -> None:
 
 def test_warm_start_reverts_when_joint_validation_does_not_improve() -> None:
     embedder = _tiny_embedder(output_dim=4, hidden_dim=3)
-    bag_before = embedder.dense_projector.embedding_bag.tier_weights[0].detach().clone()
+    bag_before = _tier0_weight(embedder).detach().clone()
     dense_before = embedder.dense_projector.dense_layers[0].detach().clone()
     scores = iter([0.8, 0.2])
     with patch(
@@ -418,16 +429,14 @@ def test_warm_start_reverts_when_joint_validation_does_not_improve() -> None:
             ),
         )
     # Revert restores the frozen projector and keeps the 1-epoch warm-start result.
-    assert torch.equal(
-        bag_before, embedder.dense_projector.embedding_bag.tier_weights[0].detach()
-    )
+    assert torch.equal(bag_before, _tier0_weight(embedder).detach())
     assert torch.equal(dense_before, embedder.dense_projector.dense_layers[0].detach())
     assert result.evaluation.epochs_trained == 1
 
 
 def test_thermal_layout_still_updates_the_projector() -> None:
     embedder = _tiny_embedder(output_dim=4, thermal=True)
-    before = embedder.dense_projector.embedding_bag.tier_weights[0].detach().clone()
+    before = _tier0_weight(embedder).detach().clone()
     finetune_binary_classification(
         embedder=embedder,
         train_texts=_texts(4),
@@ -436,9 +445,7 @@ def test_thermal_layout_still_updates_the_projector() -> None:
         test_labels=np.array([1, 0], dtype=np.float32),
         config=_aggressive_config(),
     )
-    assert not torch.equal(
-        before, embedder.dense_projector.embedding_bag.tier_weights[0].detach()
-    )
+    assert not torch.equal(before, _tier0_weight(embedder).detach())
 
 
 def test_sharded_row_batches_match_the_full_projection() -> None:
@@ -450,7 +457,7 @@ def test_sharded_row_batches_match_the_full_projection() -> None:
         np.testing.assert_allclose(by_row, full, rtol=1e-5, atol=1e-5)
         order = np.array([4, 1, 5, 0, 2], dtype=np.int64)
         gathered = (
-            embedder.project_sparse_to_dense(_rows_sharded(features, order))
+            embedder.project_sparse_to_dense(features.select_rows(order))
             .detach()
             .numpy()
         )
@@ -460,17 +467,19 @@ def test_sharded_row_batches_match_the_full_projection() -> None:
 def test_multi_shard_finetune_reuses_tfidf_and_updates_both_sides() -> None:
     embedder = _tiny_embedder(output_dim=4, hidden_dim=4, num_embedding_shards=2)
     assert embedder.dense_projector.embedding_tiers[0].num_shards == 2
-    bag_before = embedder.dense_projector.embedding_bag.tier_weights[0].detach().clone()
+    bag_before = _tier0_weight(embedder).detach().clone()
     dense_before = embedder.dense_projector.dense_layers[0].detach().clone()
     calls = 0
-    original = LexicalFeatureExtractor.transform
+    original = LuxicalEmbeddingModel.featurize_texts_to_sharded_csr
 
-    def _count_transform(self, tokenized_documents):
+    def _count_featurize(self, texts):
         nonlocal calls
         calls += 1
-        return original(self, tokenized_documents)
+        return original(self, texts)
 
-    with patch.object(LexicalFeatureExtractor, "transform", _count_transform):
+    with patch.object(
+        LuxicalEmbeddingModel, "featurize_texts_to_sharded_csr", _count_featurize
+    ):
         result = finetune_binary_classification(
             embedder=embedder,
             train_texts=_texts(4),
@@ -483,9 +492,7 @@ def test_multi_shard_finetune_reuses_tfidf_and_updates_both_sides() -> None:
         )
 
     assert calls == 3
-    assert not torch.equal(
-        bag_before, embedder.dense_projector.embedding_bag.tier_weights[0].detach()
-    )
+    assert not torch.equal(bag_before, _tier0_weight(embedder).detach())
     assert not torch.equal(
         dense_before, embedder.dense_projector.dense_layers[0].detach()
     )
@@ -511,9 +518,7 @@ def test_tiered_embedder_slice_gather_and_finetune() -> None:
 
     order = np.array([5, 0, 3, 1, 6, 2], dtype=np.int64)
     gathered = (
-        embedder.project_sparse_to_dense(_rows_sharded(features, order))
-        .detach()
-        .numpy()
+        embedder.project_sparse_to_dense(features.select_rows(order)).detach().numpy()
     )
     np.testing.assert_allclose(gathered, full[order], rtol=1e-5, atol=1e-5)
 

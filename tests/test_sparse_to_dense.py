@@ -11,6 +11,7 @@ import torch.nn.functional as F
 from luxical.misc_utils import csr_matrix_to_torch, l2_normalize
 from luxical.sparse_to_dense import (
     EmbeddingTierSpec,
+    SparseTieredEmbeddingBag,
     SparseToDenseNetwork,
     shard_csr,
     tier_index_ranges,
@@ -145,6 +146,7 @@ def test_sparse_to_dense_torch_module_gradients_match_reference_on_cpu() -> None
         _reference_forward(bow_csr_tensor, [ref_emb], [ref_dense], tiers) * target
     ).sum().backward()
 
+    assert isinstance(module.embedding_bag, SparseTieredEmbeddingBag)
     bag_grad = module.embedding_bag.tier_weights[0].grad
     dense_grad = module.dense_layers[0].grad
     assert bag_grad is not None and ref_emb.grad is not None
@@ -186,6 +188,7 @@ def test_sharded_sparse_to_dense_matches_block_sparse_reference_and_gradients() 
     target = torch.randn_like(out)
     (out * target).sum().backward()
     (ref_out * target).sum().backward()
+    assert isinstance(module.embedding_bag, SparseTieredEmbeddingBag)
     bag_grad = module.embedding_bag.tier_weights[0].grad
     assert bag_grad is not None and ref_embedding.grad is not None
     assert module.dense_layers[0].grad is not None and ref_dense.grad is not None
@@ -251,6 +254,7 @@ def test_tiered_sparse_to_dense_matches_block_sparse_reference_and_gradients() -
     target = torch.randn_like(out)
     (out * target).sum().backward()
     (ref_out * target).sum().backward()
+    assert isinstance(module.embedding_bag, SparseTieredEmbeddingBag)
     for w_param, ref_p in zip(
         module.embedding_bag.tier_weights, ref_tier_params, strict=True
     ):
@@ -319,3 +323,138 @@ def test_sparse_to_dense_zero_output_maps_to_uniform_unit_vector() -> None:
     out = net(net.shard_csr(_make_test_csr_tensor()))
     torch.testing.assert_close(out, torch.full((4, 4), 0.5, dtype=torch.float32))
     torch.testing.assert_close(torch.linalg.vector_norm(out, dim=-1), torch.ones(4))
+
+
+def test_quantize_rows_asymmetric_u8_handles_edge_cases() -> None:
+    from luxical.quantization import (
+        dequantize_rows_asymmetric_u8,
+        quantize_rows_asymmetric_u8,
+    )
+
+    gen = torch.Generator().manual_seed(42)
+    w = torch.randn(32, 64, generator=gen, dtype=torch.float32)
+    # Zero row, constant negative row, constant positive row, skewed positive row.
+    w[0].zero_()
+    w[1].fill_(-3.25)
+    w[2].fill_(7.5)
+    w[3] = torch.rand(64, generator=gen) * 2.0 + 5.0
+
+    qw, scales, biases = quantize_rows_asymmetric_u8(w)
+    assert qw.dtype == torch.uint8
+    assert scales.dtype == torch.float32
+    assert biases.dtype == torch.float32
+
+    recon = dequantize_rows_asymmetric_u8(qw, scales, biases)
+    torch.testing.assert_close(recon[0], w[0], atol=0.0, rtol=0.0)
+    torch.testing.assert_close(recon[1], w[1], atol=1e-6, rtol=0.0)
+    torch.testing.assert_close(recon[2], w[2], atol=1e-6, rtol=0.0)
+    max_step = (w.amax(dim=1) - w.amin(dim=1)) / 255.0
+    row_max_err = (recon - w).abs().amax(dim=1)
+    assert torch.all(row_max_err <= 0.501 * max_step + 1e-6)
+
+
+def test_quantized_u8_embedding_bag_matches_f32_multi_tier_and_dequantize() -> None:
+    gen = torch.Generator().manual_seed(123)
+    tiers = (
+        EmbeddingTierSpec(vocab_size=24, embedding_dim=48, num_shards=2),
+        EmbeddingTierSpec(vocab_size=40, embedding_dim=32, num_shards=3),
+    )
+    total_vocab = sum(t.vocab_size for t in tiers)
+    d0 = sum(t.output_dim for t in tiers)
+    t0 = torch.randn(48, 24, generator=gen)
+    t1 = torch.randn(32, 40, generator=gen)
+    t1[:, 0] = 0.0  # zero row
+    d1 = torch.randn(64, d0, generator=gen)
+    d2 = torch.randn(32, 64, generator=gen)
+
+    # Sparse batch including an empty document row.
+    rng = np.random.default_rng(7)
+    dense = rng.uniform(0.0, 1.0, size=(16, total_vocab)).astype(np.float32)
+    dense *= (rng.uniform(0.0, 1.0, size=(16, total_vocab)) < 0.25).astype(np.float32)
+    dense[5, :] = 0.0
+    csr = csr_matrix_to_torch(sp.csr_matrix(dense))
+
+    f32_net = SparseToDenseNetwork(
+        embedding_tiers=tiers,
+        tier_layers=[t0.clone(), t1.clone()],
+        dense_layers=[d1.clone(), d2.clone()],
+    )
+    u8_net = f32_net.with_quantized_embedding_bag()
+    assert u8_net.embedding_bag.is_quantized
+    assert not u8_net.training
+
+    batch = f32_net.shard_csr(csr)
+    out_f32 = f32_net(batch)
+    out_u8 = u8_net(batch)
+    assert out_u8.shape == out_f32.shape
+    cosines = F.cosine_similarity(out_f32, out_u8, dim=-1)
+    assert float(cosines.detach().min()) > 0.9995
+
+    # Verify Rust CPU kernel matches standard F.embedding_bag on dequantized weights.
+    deq_net = u8_net.with_dequantized_embedding_bag()
+    assert not deq_net.embedding_bag.is_quantized
+    torch.testing.assert_close(
+        u8_net.embedding_bag(batch),
+        deq_net.embedding_bag(batch),
+        rtol=1e-5,
+        atol=1e-5,
+    )
+    deq_net.train(True)
+    assert deq_net.training
+
+    # Quantized bag is inference-only.
+    with pytest.raises(RuntimeError, match="inference-only"):
+        u8_net.train(True)
+
+    tb0 = batch.tiers[0]
+    grad_batch = type(batch)(
+        batch_size=batch.batch_size,
+        vocab_size=batch.vocab_size,
+        tiers=(
+            type(tb0)(
+                vocab_size=tb0.vocab_size,
+                num_shards=tb0.num_shards,
+                offsets=tb0.offsets,
+                indices=tb0.indices,
+                values=tb0.values.clone().requires_grad_(True),
+            ),
+            batch.tiers[1],
+        ),
+    )
+    with pytest.raises(RuntimeError, match="autograd"):
+        u8_net(grad_batch)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is not available")
+def test_quantized_u8_embedding_bag_triton_matches_cpu_on_cuda() -> None:
+    gen = torch.Generator().manual_seed(99)
+    tiers = (
+        EmbeddingTierSpec(vocab_size=24, embedding_dim=48, num_shards=2),
+        EmbeddingTierSpec(vocab_size=40, embedding_dim=32, num_shards=2),
+    )
+    t0 = torch.randn(48, 24, generator=gen)
+    t1 = torch.randn(32, 40, generator=gen)
+    d1 = torch.randn(16, 48 * 2 + 32 * 2, generator=gen)
+    rng = np.random.default_rng(11)
+    dense = rng.uniform(0.0, 1.0, size=(12, 64)).astype(np.float32)
+    dense *= (rng.uniform(0.0, 1.0, size=(12, 64)) < 0.3).astype(np.float32)
+    dense[3, :] = 0.0
+    csr = csr_matrix_to_torch(sp.csr_matrix(dense))
+
+    cpu_net = SparseToDenseNetwork(
+        embedding_tiers=tiers,
+        tier_layers=[t0.clone(), t1.clone()],
+        dense_layers=[d1.clone()],
+        embedding_bag_dtype=torch.uint8,
+    )
+    cuda_net = SparseToDenseNetwork(
+        embedding_tiers=tiers,
+        tier_layers=[t0.clone(), t1.clone()],
+        dense_layers=[d1.clone()],
+        embedding_bag_dtype=torch.uint8,
+    ).to("cuda")
+
+    batch_cpu = cpu_net.shard_csr(csr)
+    out_cpu = cpu_net(batch_cpu)
+    out_cuda = cuda_net(batch_cpu.to("cuda")).cpu()
+    torch.testing.assert_close(out_cuda, out_cpu, rtol=1e-4, atol=1e-5)

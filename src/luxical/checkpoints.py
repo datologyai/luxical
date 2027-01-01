@@ -10,30 +10,35 @@ import numpy as np
 import torch
 from numpy.typing import NDArray
 from safetensors.torch import load as load_safetensors_bytes
+from safetensors.torch import load_file as load_safetensors_file
 from safetensors.torch import save as save_safetensors_bytes
 
 from luxical.lexical_features import LexicalFeatureExtractor
 from luxical.misc_utils import open_binary_path, open_text_path
 from luxical.model import LuxicalEmbeddingModel
-from luxical.sparse_to_dense import EmbeddingTierSpec, SparseToDenseNetwork
+from luxical.quantization import dequantize_rows_asymmetric_u8
+from luxical.sparse_to_dense import (
+    EmbeddingTierSpec,
+    QuantizedSparseTieredEmbeddingBag,
+    SparseToDenseNetwork,
+)
 from luxical.thermal import ThermalEmbeddingLayout
 from luxical.tokenization import ArrowTokenizer
 
 # Checkpoint format versions:
-#   v1: Legacy format (Luxical 1.x .npz and early safetensors: single-shard bag + post-embedding ReLU)
-#   v4: Luxical 2.0 canonical safetensors (frequency-tiered modulo-sharded bags + mlp_layer_* + optional thermal)
-LEGACY_MODEL_FORMAT_VERSION = 1
-LUXICAL_TWO_MODEL_FORMAT_VERSION = 4
-SUPPORTED_MODEL_FORMAT_VERSIONS = (
-    LEGACY_MODEL_FORMAT_VERSION,
-    LUXICAL_TWO_MODEL_FORMAT_VERSION,
-)
+#   1: Legacy format (Luxical 1.x .npz and early safetensors: single-shard bag + post-embedding ReLU)
+#   4: Luxical 2.0 canonical safetensors (frequency-tiered modulo-sharded bags + mlp_layer_* + optional thermal)
+#   5: Luxical 3.0+ safetensors (omits redundant ngram_keys/ngram_vals; optional asymmetric uint8 embedding tiers)
+CURRENT_MODEL_FORMAT_VERSION = 5
+SUPPORTED_MODEL_FORMAT_VERSIONS = (1, 4, CURRENT_MODEL_FORMAT_VERSION)
 DEFAULT_CHECKPOINT_FILENAME = "model.safetensors"
 DEFAULT_TOKENIZER_FILENAME = "tokenizer.json"
 STATE_KEY_PREFIX = "embedder"
 THERMAL_TEMPERATURES_KEY = "thermal_temperatures"
 EMBEDDING_TIER_SPECS_KEY = "embedding_tier_specs"
 EMBEDDING_TIER_WEIGHT_PREFIX = "embedding_tier_weight"
+EMBEDDING_TIER_SCALE_PREFIX = "embedding_tier_scale"
+EMBEDDING_TIER_BIAS_PREFIX = "embedding_tier_bias"
 NUM_MLP_LAYERS_KEY = "num_mlp_layers"
 MLP_LAYER_PREFIX = "mlp_layer"
 
@@ -78,15 +83,17 @@ def _cpu_tensor(state_dict: Mapping[str, torch.Tensor], name: str) -> torch.Tens
     return tensor
 
 
-def _f32_layer_tensor(
-    state_dict: Mapping[str, torch.Tensor], name: str
+def _layer_tensor(
+    state_dict: Mapping[str, torch.Tensor],
+    name: str,
+    expected_dtype: torch.dtype = torch.float32,
 ) -> torch.Tensor:
     tensor = _cpu_tensor(state_dict, name)
-    if tensor.dtype != torch.float32:
+    if tensor.dtype != expected_dtype:
         raise ValueError(
-            f"Checkpoint layer '{STATE_KEY_PREFIX}.{name}' must have dtype float32, got {tensor.dtype}."
+            f"Checkpoint layer '{STATE_KEY_PREFIX}.{name}' must have dtype {expected_dtype}, got {tensor.dtype}."
         )
-    return tensor.clone()
+    return tensor
 
 
 def _build_legacy_v1_model(
@@ -96,6 +103,8 @@ def _build_legacy_v1_model(
     ngram_values: NDArray[np.uint32],
     idf_values: NDArray[np.float32],
     layers: Sequence[torch.Tensor | NDArray[np.float32]],
+    *,
+    embedding_bag_dtype: torch.dtype | None = None,
 ) -> LuxicalEmbeddingModel:
     tier_spec = EmbeddingTierSpec(
         vocab_size=int(layers[0].shape[1]),
@@ -107,6 +116,7 @@ def _build_legacy_v1_model(
         tier_layers=[layers[0]],
         dense_layers=list(layers[1:]),
         _legacy_embedding_relu=True,
+        embedding_bag_dtype=embedding_bag_dtype,
     )
     return LuxicalEmbeddingModel(
         tokenizer=tokenizer,
@@ -120,6 +130,10 @@ def _build_legacy_v1_model(
     )
 
 
+def _cpu_copy(tensor: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+    return tensor.detach().to(device="cpu", dtype=dtype).contiguous().clone()
+
+
 def model_to_tensor_state_dict(
     model: LuxicalEmbeddingModel,
 ) -> OrderedDict[str, torch.Tensor]:
@@ -129,42 +143,59 @@ def model_to_tensor_state_dict(
         state_dict[f"{STATE_KEY_PREFIX}.{name}"] = tensor
 
     extractor = model.lexical_feature_extractor
-    ngram_keys, ngram_values = extractor.unpacked_ngram_map
     projector = model.dense_projector
-    all_layers = _dense_layers_as_numpy(projector)
+    embedding_bag = projector.embedding_bag
 
-    if projector.has_legacy_embedding_relu:
+    # Luxical 2.0+ does not target v1 for new models, but v1 serialization is retained so
+    # loaded 1.x models (which require the post-embedding ReLU absent from v4/v5) can still
+    # be fine-tuned, re-saved, or exported to Hugging Face safetensors without losing parity.
+    if projector._legacy_embedding_relu:
         if model.thermal_layout is not None:
             raise ValueError("Legacy v1 checkpoints do not support thermal_layout.")
-        put("version", torch.tensor([LEGACY_MODEL_FORMAT_VERSION], dtype=torch.int64))
-    else:
-        put(
-            "version",
-            torch.tensor([LUXICAL_TWO_MODEL_FORMAT_VERSION], dtype=torch.int64),
-        )
-
-    put("recognized_ngrams", torch.from_numpy(extractor.vocabulary_ngrams))
-    put("ngram_keys", torch.from_numpy(ngram_keys))
-    put("ngram_vals", torch.from_numpy(ngram_values))
-    put("idf_values", torch.from_numpy(extractor.idf_values))
-
-    if projector.has_legacy_embedding_relu:
+        if embedding_bag.is_quantized:
+            raise ValueError("Legacy v1 checkpoints do not support quantized weights.")
+        put("version", torch.tensor([1], dtype=torch.int64))
+        put("recognized_ngrams", torch.from_numpy(extractor.vocabulary_ngrams))
+        put("ngram_keys", torch.from_numpy(extractor.ngram_keys))
+        put("ngram_vals", torch.from_numpy(extractor.ngram_values))
+        put("idf_values", torch.from_numpy(extractor.idf_values))
+        all_layers = _dense_layers_as_numpy(projector)
         put("num_layers", torch.tensor([len(all_layers)], dtype=torch.int64))
         for index, layer in enumerate(all_layers):
             put(f"nn_layer_{index}", torch.from_numpy(layer))
         return state_dict
 
-    num_tiers = len(projector.embedding_tiers)
+    # v5 omits redundant ngram_keys/ngram_vals (~34 MiB at 3M vocab); recomputed in Rust on load.
+    put("version", torch.tensor([CURRENT_MODEL_FORMAT_VERSION], dtype=torch.int64))
+    put("recognized_ngrams", torch.from_numpy(extractor.vocabulary_ngrams))
+    put("idf_values", torch.from_numpy(extractor.idf_values))
+
     tier_rows = [
         [s.vocab_size, s.embedding_dim, s.num_shards] for s in projector.embedding_tiers
     ]
     put(EMBEDDING_TIER_SPECS_KEY, torch.tensor(tier_rows, dtype=torch.int64))
-    for t, layer in enumerate(all_layers[:num_tiers]):
-        put(f"{EMBEDDING_TIER_WEIGHT_PREFIX}_{t}", torch.from_numpy(layer))
-    mlp_layers = all_layers[num_tiers:]
+    if isinstance(embedding_bag, QuantizedSparseTieredEmbeddingBag):
+        for t, tier in enumerate(embedding_bag.tiers):
+            put(
+                f"{EMBEDDING_TIER_WEIGHT_PREFIX}_{t}",
+                _cpu_copy(tier.qweight.T, torch.uint8),
+            )
+            put(
+                f"{EMBEDDING_TIER_SCALE_PREFIX}_{t}",
+                _cpu_copy(tier.scales, torch.float32),
+            )
+            put(
+                f"{EMBEDDING_TIER_BIAS_PREFIX}_{t}",
+                _cpu_copy(tier.biases, torch.float32),
+            )
+    else:
+        for t, layer in enumerate(embedding_bag.tier_layers_logical()):
+            put(f"{EMBEDDING_TIER_WEIGHT_PREFIX}_{t}", _cpu_copy(layer, torch.float32))
+
+    mlp_layers = list(projector.dense_layers)
     put(NUM_MLP_LAYERS_KEY, torch.tensor([len(mlp_layers)], dtype=torch.int64))
     for index, layer in enumerate(mlp_layers):
-        put(f"{MLP_LAYER_PREFIX}_{index}", torch.from_numpy(layer))
+        put(f"{MLP_LAYER_PREFIX}_{index}", _cpu_copy(layer, torch.float32))
 
     if model.thermal_layout is not None:
         temps = torch.tensor(model.thermal_layout.temperatures, dtype=torch.float64)
@@ -175,6 +206,8 @@ def model_to_tensor_state_dict(
 def model_from_weight_state_dict(
     tokenizer: ArrowTokenizer,
     state_dict: Mapping[str, torch.Tensor],
+    *,
+    embedding_bag_dtype: torch.dtype | None = None,
 ) -> LuxicalEmbeddingModel:
     version = int(_cpu_tensor(state_dict, "version")[0].item())
     if version not in SUPPORTED_MODEL_FORMAT_VERSIONS:
@@ -184,8 +217,6 @@ def model_from_weight_state_dict(
         )
 
     vocabulary_ngrams = _cpu_tensor(state_dict, "recognized_ngrams").numpy().copy()
-    ngram_keys = _cpu_tensor(state_dict, "ngram_keys").numpy().copy()
-    ngram_values = _cpu_tensor(state_dict, "ngram_vals").numpy().copy()
     idf_tensor = _cpu_tensor(state_dict, "idf_values")
     if idf_tensor.dtype != torch.float32:
         raise ValueError(
@@ -193,13 +224,36 @@ def model_from_weight_state_dict(
         )
     idf_values = idf_tensor.numpy().copy()
 
-    if version == LEGACY_MODEL_FORMAT_VERSION:
+    has_saved_ngram_map = (
+        f"{STATE_KEY_PREFIX}.ngram_keys" in state_dict
+        and f"{STATE_KEY_PREFIX}.ngram_vals" in state_dict
+    )
+
+    if version == 1:
+        ngram_keys = _cpu_tensor(state_dict, "ngram_keys").numpy().copy()
+        ngram_values = _cpu_tensor(state_dict, "ngram_vals").numpy().copy()
         num_layers = int(_cpu_tensor(state_dict, "num_layers")[0].item())
-        layers = [
-            _f32_layer_tensor(state_dict, f"nn_layer_{i}") for i in range(num_layers)
-        ]
+        layers = [_layer_tensor(state_dict, f"nn_layer_{i}") for i in range(num_layers)]
         return _build_legacy_v1_model(
-            tokenizer, vocabulary_ngrams, ngram_keys, ngram_values, idf_values, layers
+            tokenizer,
+            vocabulary_ngrams,
+            ngram_keys,
+            ngram_values,
+            idf_values,
+            layers,
+            embedding_bag_dtype=embedding_bag_dtype,
+        )
+
+    if has_saved_ngram_map:
+        lexical_extractor = LexicalFeatureExtractor(
+            vocabulary_ngrams=vocabulary_ngrams,
+            ngram_keys=_cpu_tensor(state_dict, "ngram_keys").numpy().copy(),
+            ngram_values=_cpu_tensor(state_dict, "ngram_vals").numpy().copy(),
+            idf_values=idf_values,
+        )
+    else:
+        lexical_extractor = LexicalFeatureExtractor.from_vocabulary_ngrams(
+            vocabulary_ngrams, idf_values
         )
 
     specs_tensor = _cpu_tensor(state_dict, EMBEDDING_TIER_SPECS_KEY)
@@ -211,19 +265,56 @@ def model_from_weight_state_dict(
         EmbeddingTierSpec(int(row[0]), int(row[1]), int(row[2]))
         for row in specs_tensor.tolist()
     )
-    tier_layers = [
-        _f32_layer_tensor(state_dict, f"{EMBEDDING_TIER_WEIGHT_PREFIX}_{t}")
-        for t in range(len(tier_specs))
-    ]
+    has_quantized_tiers = (
+        version == CURRENT_MODEL_FORMAT_VERSION
+        and f"{STATE_KEY_PREFIX}.{EMBEDDING_TIER_SCALE_PREFIX}_0" in state_dict
+    )
+    tier_scales: list[torch.Tensor] | None = None
+    tier_biases: list[torch.Tensor] | None = None
+    effective_bag_dtype = embedding_bag_dtype
+    if has_quantized_tiers:
+        q_tiers = [
+            _layer_tensor(
+                state_dict, f"{EMBEDDING_TIER_WEIGHT_PREFIX}_{t}", torch.uint8
+            )
+            for t in range(len(tier_specs))
+        ]
+        loaded_scales = [
+            _layer_tensor(state_dict, f"{EMBEDDING_TIER_SCALE_PREFIX}_{t}")
+            for t in range(len(tier_specs))
+        ]
+        loaded_biases = [
+            _layer_tensor(state_dict, f"{EMBEDDING_TIER_BIAS_PREFIX}_{t}")
+            for t in range(len(tier_specs))
+        ]
+        if embedding_bag_dtype is None or embedding_bag_dtype == torch.uint8:
+            tier_layers = q_tiers
+            tier_scales = loaded_scales
+            tier_biases = loaded_biases
+            effective_bag_dtype = None
+        else:
+            tier_layers = [
+                dequantize_rows_asymmetric_u8(q.T, s, b).T.contiguous()
+                for q, s, b in zip(q_tiers, loaded_scales, loaded_biases, strict=True)
+            ]
+    else:
+        tier_layers = [
+            _layer_tensor(state_dict, f"{EMBEDDING_TIER_WEIGHT_PREFIX}_{t}")
+            for t in range(len(tier_specs))
+        ]
+
     num_mlp_layers = int(_cpu_tensor(state_dict, NUM_MLP_LAYERS_KEY)[0].item())
     mlp_layers = [
-        _f32_layer_tensor(state_dict, f"{MLP_LAYER_PREFIX}_{i}")
+        _layer_tensor(state_dict, f"{MLP_LAYER_PREFIX}_{i}")
         for i in range(num_mlp_layers)
     ]
     dense = SparseToDenseNetwork(
         embedding_tiers=tier_specs,
         tier_layers=tier_layers,
         dense_layers=mlp_layers,
+        embedding_bag_dtype=effective_bag_dtype,
+        tier_scales=tier_scales,
+        tier_biases=tier_biases,
     )
 
     thermal_layout = None
@@ -237,12 +328,7 @@ def model_from_weight_state_dict(
 
     return LuxicalEmbeddingModel(
         tokenizer=tokenizer,
-        lexical_feature_extractor=LexicalFeatureExtractor(
-            vocabulary_ngrams=vocabulary_ngrams,
-            ngram_keys=ngram_keys,
-            ngram_values=ngram_values,
-            idf_values=idf_values,
-        ),
+        lexical_feature_extractor=lexical_extractor,
         dense_projector=dense,
         thermal_layout=thermal_layout,
     )
@@ -277,26 +363,38 @@ def save_model(model: LuxicalEmbeddingModel, path: str | Path) -> str:
     return save_checkpoint_snapshot(snapshot_model(model), path)
 
 
-def load_model(path: str | Path) -> LuxicalEmbeddingModel:
+def load_model(
+    path: str | Path,
+    *,
+    embedding_bag_dtype: torch.dtype | None = None,
+) -> LuxicalEmbeddingModel:
     loc = _normalize_uri(path)
     if is_legacy_npz_path(loc):
-        return load_model_from_legacy_npz(loc)
+        return load_model_from_legacy_npz(loc, embedding_bag_dtype=embedding_bag_dtype)
     weights_uri, tokenizer_uri = resolve_safetensors_checkpoint_paths(loc)
     with open_text_path(tokenizer_uri, "r") as f:
         tokenizer = ArrowTokenizer(f.read())
-    with open_binary_path(weights_uri, "rb") as f:
-        state_dict = load_safetensors_bytes(f.read())
-    return model_from_weight_state_dict(tokenizer, state_dict)
+    if _is_remote_uri(weights_uri):
+        with open_binary_path(weights_uri, "rb") as f:
+            state_dict = load_safetensors_bytes(f.read())
+    else:
+        state_dict = load_safetensors_file(weights_uri, device="cpu")
+    return model_from_weight_state_dict(
+        tokenizer, state_dict, embedding_bag_dtype=embedding_bag_dtype
+    )
 
 
-def load_model_from_legacy_npz(path: str | Path) -> LuxicalEmbeddingModel:
+def load_model_from_legacy_npz(
+    path: str | Path,
+    *,
+    embedding_bag_dtype: torch.dtype | None = None,
+) -> LuxicalEmbeddingModel:
     loc = _normalize_uri(path)
     with open_binary_path(loc, "rb") as f, np.load(f, allow_pickle=False) as npzfile:
         version = int(npzfile["version"].item())
-        if version != LEGACY_MODEL_FORMAT_VERSION:
+        if version != 1:
             raise NotImplementedError(
-                f"Unsupported model version {version}. Legacy npz supports version "
-                f"{LEGACY_MODEL_FORMAT_VERSION}."
+                f"Unsupported model version {version}. Legacy npz supports version 1."
             )
 
         tokenizer = ArrowTokenizer(npzfile["tokenizer"].tobytes().decode("utf-8"))
@@ -308,7 +406,13 @@ def load_model_from_legacy_npz(path: str | Path) -> LuxicalEmbeddingModel:
         layers = [npzfile[f"nn_layer_{index}"] for index in range(num_layers)]
 
     return _build_legacy_v1_model(
-        tokenizer, vocabulary_ngrams, ngram_keys, ngram_values, idf_values, layers
+        tokenizer,
+        vocabulary_ngrams,
+        ngram_keys,
+        ngram_values,
+        idf_values,
+        layers,
+        embedding_bag_dtype=embedding_bag_dtype,
     )
 
 

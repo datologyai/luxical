@@ -14,7 +14,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Generic, Protocol, TypeVar
 
-import numba
 import numpy as np
 import pandas as pd
 import pyarrow as pa
@@ -191,48 +190,6 @@ MulticlassFinetuneResult = FinetuneResult[MulticlassClassificationEvalResult]
 MultilabelFinetuneResult = FinetuneResult[MultilabelClassificationEvalResult]
 
 
-@numba.njit(nogil=True)
-def _gather_sharded_rows(
-    offsets: NDArray[np.int64],
-    indices: NDArray[np.int64],
-    values: NDArray[np.float32],
-    row_indices: NDArray[np.int64],
-    num_shards: int,
-) -> tuple[NDArray[np.int64], NDArray[np.int64], NDArray[np.float32]]:
-    """Copy each selected row's shard bags into one compact batch.
-
-    ``shard_csr`` stores document ``row`` as bags
-    ``[row * num_shards, (row + 1) * num_shards)``, and those bags occupy one
-    contiguous span of ``indices``. A shuffled minibatch re-packs those spans
-    and rewrites the per-shard offsets so the embedding bag still sees ``N``
-    bags per document.
-    """
-    n_rows = row_indices.shape[0]
-    total = 0
-    for row_index in range(n_rows):
-        bag_start = row_indices[row_index] * num_shards
-        total += offsets[bag_start + num_shards] - offsets[bag_start]
-    out_offsets = np.empty(n_rows * num_shards + 1, dtype=np.int64)
-    out_indices = np.empty(total, dtype=np.int64)
-    out_values = np.empty(total, dtype=np.float32)
-    out_offsets[0] = 0
-    cursor = 0
-    bag_out = 0
-    for row_index in range(n_rows):
-        bag_start = row_indices[row_index] * num_shards
-        start = offsets[bag_start]
-        count = offsets[bag_start + num_shards] - start
-        if count:
-            out_indices[cursor : cursor + count] = indices[start : start + count]
-            out_values[cursor : cursor + count] = values[start : start + count]
-        row_cursor = cursor
-        cursor += count
-        for shard in range(num_shards):
-            bag_out += 1
-            out_offsets[bag_out] = row_cursor + (offsets[bag_start + shard + 1] - start)
-    return out_offsets, out_indices, out_values
-
-
 def cache_tfidf(
     embedder: LuxicalEmbeddingModel,
     texts: Sequence[str],
@@ -244,23 +201,7 @@ def cache_tfidf(
     """
     if len(texts) == 0:
         raise ValueError("Cannot featurize an empty text split.")
-    features = embedder.lexical_featurize(embedder.tokenize(texts))
-    if features.layout != torch.sparse_csr:
-        raise ValueError("Expected TF-IDF features as a sparse CSR tensor.")
-    width = int(features.shape[1])
-    if width != embedder.dense_projector.input_dim:
-        raise ValueError(
-            "TF-IDF width does not match the projector input dimension: "
-            f"{width} != {embedder.dense_projector.input_dim}."
-        )
-    return embedder.shard_lexical_features(features)
-
-
-def _require_cpu(projector: SparseToDenseNetwork) -> None:
-    if projector.device.type != "cpu":
-        raise ValueError(
-            f"embeval fine-tuning runs on CPU only, got projector on {projector.device}."
-        )
+    return embedder.featurize_texts_to_sharded_csr(texts)
 
 
 def _slice_tier(tier: TierCsrBatch, start: int, end: int) -> TierCsrBatch:
@@ -290,37 +231,6 @@ def _slice_sharded(
     )
 
 
-def _rows_tier(tier: TierCsrBatch, row_indices: NDArray[np.int64]) -> TierCsrBatch:
-    out_offsets, out_indices, out_values = _gather_sharded_rows(
-        np.ascontiguousarray(tier.offsets.numpy(), dtype=np.int64),
-        np.ascontiguousarray(tier.indices.numpy(), dtype=np.int64),
-        np.ascontiguousarray(tier.values.numpy(), dtype=np.float32),
-        row_indices,
-        tier.num_shards,
-    )
-    return TierCsrBatch(
-        vocab_size=tier.vocab_size,
-        num_shards=tier.num_shards,
-        offsets=torch.from_numpy(out_offsets),
-        indices=torch.from_numpy(out_indices),
-        values=torch.from_numpy(out_values),
-    )
-
-
-def _rows_sharded(
-    features: ShardedCsrBatch,
-    row_indices: NDArray[np.int64],
-) -> ShardedCsrBatch:
-    if features.device.type != "cpu":
-        raise ValueError("Cached TF-IDF batches must live on CPU.")
-    contiguous_rows = np.ascontiguousarray(row_indices, dtype=np.int64)
-    return ShardedCsrBatch(
-        batch_size=int(contiguous_rows.shape[0]),
-        vocab_size=features.vocab_size,
-        tiers=tuple(_rows_tier(tier, contiguous_rows) for tier in features.tiers),
-    )
-
-
 @contextmanager
 def _evaluating(*modules: nn.Module) -> Iterator[None]:
     was_training = [module.training for module in modules]
@@ -340,10 +250,10 @@ def embed_cached_tfidf(
     *,
     batch_size: int,
 ) -> NDArray[np.float32]:
-    """Project cached sharded rows on CPU with the current projector weights."""
+    """Project cached sharded rows with the current projector weights (CPU or CUDA)."""
     if features.batch_size == 0:
         raise ValueError("Cannot embed an empty feature matrix.")
-    _require_cpu(embedder.dense_projector)
+    device = embedder.dense_projector.device
     out = np.empty(
         (features.batch_size, embedder.dense_projector.output_dim),
         dtype=np.float32,
@@ -351,9 +261,11 @@ def embed_cached_tfidf(
     with _evaluating(embedder.dense_projector):
         for start in range(0, features.batch_size, batch_size):
             end = min(start + batch_size, features.batch_size)
-            batch = _slice_sharded(features, start, end)
+            batch = _slice_sharded(features, start, end).to(device)
             embeddings = embedder.project_sparse_to_dense(batch)
-            out[start:end] = embeddings.detach().numpy().astype(np.float32, copy=False)
+            out[start:end] = (
+                embeddings.detach().cpu().numpy().astype(np.float32, copy=False)
+            )
     return out
 
 
@@ -393,11 +305,14 @@ def _mean_batch_loss(
     total = 0.0
     weight = 0
     n_rows = int(y.shape[0])
+    device = embedder.dense_projector.device
     for start in range(0, n_rows, batch_size):
         end = min(start + batch_size, n_rows)
-        targets = torch.from_numpy(np.ascontiguousarray(y[start:end]))
+        targets = torch.from_numpy(np.ascontiguousarray(y[start:end])).to(device)
         logits = head(
-            embedder.project_sparse_to_dense(_slice_sharded(features, start, end))
+            embedder.project_sparse_to_dense(
+                _slice_sharded(features, start, end).to(device)
+            )
         )
         element_count = int(targets.numel())
         total += batch_loss(logits, targets).item() * element_count
@@ -481,9 +396,12 @@ def _train_joint(
         )
 
     projector = embedder.dense_projector
-    _require_cpu(projector)
+    device = projector.device
+    head_device = next(head.parameters()).device
+    head.to(device)
     logger.info(
-        "Joint AdamW bag_lr=%g dense_lr=%g head_lr=%g beta=%g",
+        "Joint AdamW device=%s bag_lr=%g dense_lr=%g head_lr=%g beta=%g",
+        device,
         config.bag_lr,
         config.projector_lr,
         train.optimizer_lr,
@@ -509,11 +427,13 @@ def _train_joint(
             permutation = rng.permutation(n_rows)
             for stop in range(train.batch_size, n_rows + 1, train.batch_size):
                 rows = permutation[stop - train.batch_size : stop]
-                targets = torch.from_numpy(np.ascontiguousarray(y[rows]))
+                targets = torch.from_numpy(np.ascontiguousarray(y[rows])).to(device)
                 optimizer.zero_grad()
                 loss = batch_loss(
                     head(
-                        embedder.project_sparse_to_dense(_rows_sharded(features, rows))
+                        embedder.project_sparse_to_dense(
+                            features.select_rows(rows).to(device)
+                        )
                     ),
                     targets,
                 )
@@ -578,6 +498,7 @@ def _train_joint(
             )
         projector.train()
         head.train()
+    head.to(head_device)
     return TrainResult(epochs_trained=epochs_trained, early_stopping=early_stopping)
 
 
@@ -621,12 +542,11 @@ def _finetune(
         E,
     ],
 ) -> FinetuneResult[E]:
-    """Cache splits, optionally warm-start the head, then train jointly on CPU.
+    """Cache splits, optionally warm-start the head, then train jointly on the projector's device.
 
     The joint run is discarded when its validation headline does not strictly
     beat the warm start.
     """
-    _require_cpu(embedder.dense_projector)
     if config.warm_start is not None and (validation_texts is None or y_val is None):
         raise ValueError("warm_start requires a validation split.")
 

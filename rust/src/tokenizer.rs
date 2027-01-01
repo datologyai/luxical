@@ -154,12 +154,13 @@ impl ArrowTokenizer {
     }
 
     /// Tokenizes a pyarrow StringArray / LargeStringArray (or Sequence[str]) and returns a pyarrow.LargeListArray.
-    #[pyo3(signature = (texts, add_special_tokens = true))]
+    #[pyo3(signature = (texts, add_special_tokens = true, truncate_max_length = None))]
     pub fn tokenize(
         &self,
         py: Python<'_>,
         texts: &Bound<'_, PyAny>,
         add_special_tokens: bool,
+        truncate_max_length: Option<usize>,
     ) -> PyResult<PyObject> {
         let batch = TextBatch::from_py(texts)?;
         let n = batch.len();
@@ -177,7 +178,13 @@ impl ArrowTokenizer {
                             scratch.clear();
                             self.tokenizer
                                 .encode_into(text, &encode_options, scratch)
-                                .map(|()| Some(scratch.iter().map(|t| t.id()).collect()))
+                                .map(|()| {
+                                    let limit = truncate_max_length
+                                        .map_or(scratch.len(), |max_len| {
+                                            scratch.len().min(max_len)
+                                        });
+                                    Some(scratch[..limit].iter().map(|t| t.id()).collect())
+                                })
                                 .map_err(|err| format!("Failed to encode text: {err}"))
                         }
                     },

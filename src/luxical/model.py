@@ -68,11 +68,7 @@ class LuxicalEmbeddingModel:
 
     @property
     def vocab_size(self) -> int:
-        return int(self.lexical_feature_extractor.vocabulary_ngrams.shape[0])
-
-    @property
-    def max_ngram_length(self) -> int:
-        return self.lexical_feature_extractor.max_ngram_length
+        return self.lexical_feature_extractor.vocab_size
 
     @property
     def device(self) -> torch.device:
@@ -89,6 +85,36 @@ class LuxicalEmbeddingModel:
     def train(self, mode: bool = True) -> LuxicalEmbeddingModel:
         self.dense_projector.train(mode)
         return self
+
+    def with_quantized_embedding_bag(self) -> LuxicalEmbeddingModel:
+        """Return a shallow copy with an inference-only asymmetric ``uint8`` embedding bag.
+
+        Unchanged components (tokenizer, lexical extractor, dense MLP weights, thermal layout)
+        are shared with ``self``.
+        """
+        return LuxicalEmbeddingModel(
+            tokenizer=self.tokenizer,
+            lexical_feature_extractor=self.lexical_feature_extractor,
+            dense_projector=self.dense_projector.with_quantized_embedding_bag(),
+            thermal_layout=self.thermal_layout,
+        )
+
+    def with_dequantized_embedding_bag(
+        self, dtype: torch.dtype = torch.float32
+    ) -> LuxicalEmbeddingModel:
+        """Return a shallow copy with a dequantized floating-point embedding bag.
+
+        Unchanged components (tokenizer, lexical extractor, dense MLP weights, thermal layout)
+        are shared with ``self``.
+        """
+        return LuxicalEmbeddingModel(
+            tokenizer=self.tokenizer,
+            lexical_feature_extractor=self.lexical_feature_extractor,
+            dense_projector=self.dense_projector.with_dequantized_embedding_bag(
+                dtype=dtype
+            ),
+            thermal_layout=self.thermal_layout,
+        )
 
     def _tier_spec_tuples(self) -> list[tuple[int, int]]:
         return [

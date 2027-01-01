@@ -12,7 +12,7 @@ from numpy.typing import NDArray
 from luxical.builders import build_model_from_ngram_summary
 from luxical.model import LuxicalEmbeddingModel
 from luxical.ngrams import NgramSummary
-from luxical.sparse_to_dense import EmbeddingTierSpec
+from luxical.sparse_to_dense import EmbeddingTierSpec, SparseTieredEmbeddingBag
 from tests.testing_utils import create_test_arrow_tokenizer, create_test_model
 
 
@@ -147,23 +147,17 @@ def test_embed_texts_preserves_autograd_gradients_during_training() -> None:
         dtype=out_fused.dtype,
     )
     (out_fused * target).sum().backward()
-    fused_grads = [
-        w.grad.clone()
-        for w in model.dense_projector.embedding_bag.tier_weights
-        if w.grad is not None
-    ]
-    assert len(fused_grads) == len(model.dense_projector.embedding_bag.tier_weights)
+    bag = model.dense_projector.embedding_bag
+    assert isinstance(bag, SparseTieredEmbeddingBag)
+    fused_grads = [w.grad.clone() for w in bag.tier_weights if w.grad is not None]
+    assert len(fused_grads) == len(bag.tier_weights)
 
     model.dense_projector.zero_grad()
     tokens = model.tokenize(texts)
     sharded = model.shard_lexical_features(model.lexical_featurize(tokens))
     out_ref = model.project_sparse_to_dense(sharded)
     (out_ref * target).sum().backward()
-    ref_grads = [
-        w.grad.clone()
-        for w in model.dense_projector.embedding_bag.tier_weights
-        if w.grad is not None
-    ]
+    ref_grads = [w.grad.clone() for w in bag.tier_weights if w.grad is not None]
 
     torch.testing.assert_close(
         out_fused.detach(), out_ref.detach(), rtol=1e-5, atol=1e-6

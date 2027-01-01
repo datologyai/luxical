@@ -112,6 +112,7 @@ from huggingface_hub import snapshot_download
 
 import luxical
 import luxical.misc_utils
+import luxical.quantization
 
 model = luxical.load_model(snapshot_download("DatologyAI/luxical-two"))
 emb = model.batch_embed_texts(["Luxical goes", "very fast"], progress_bars=True)
@@ -121,8 +122,8 @@ emb = model.batch_embed_texts(["Luxical goes", "very fast"], progress_bars=True)
 # Luxical models typically experience no quality degradation from uint8 quantization.
 # Additionally, file-formats supporting dictionary-encoding-based compression
 # (e.g. Parquet) may automatically compress roundtrip-quantized data by 4x.
-emb_uint8 = luxical.misc_utils.fast_8bit_uniform_scalar_quantize(emb, limit=0.5)
-emb_roundtrip = luxical.misc_utils.dequantize_8bit_uniform_scalar_quantized(
+emb_uint8 = luxical.quantization.fast_8bit_uniform_scalar_quantize(emb, limit=0.5)
+emb_roundtrip = luxical.quantization.dequantize_8bit_uniform_scalar_quantized(
     emb_uint8, limit=0.5
 )
 

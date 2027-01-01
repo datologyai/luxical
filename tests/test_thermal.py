@@ -10,8 +10,7 @@ import torch
 
 from luxical.builders import build_model_from_ngram_summary
 from luxical.checkpoints import (
-    LEGACY_MODEL_FORMAT_VERSION,
-    LUXICAL_TWO_MODEL_FORMAT_VERSION,
+    CURRENT_MODEL_FORMAT_VERSION,
     load_model,
     model_from_weight_state_dict,
     model_to_tensor_state_dict,
@@ -191,7 +190,7 @@ def test_thermal_checkpoint_roundtrip_preserves_layout_and_embeddings(
         create_test_model(), thermal_layout=ThermalEmbeddingLayout((0.01, 0.1, 0.3), 3)
     )
     state = model_to_tensor_state_dict(model)
-    assert state["embedder.version"].item() == LUXICAL_TWO_MODEL_FORMAT_VERSION
+    assert state["embedder.version"].item() == CURRENT_MODEL_FORMAT_VERSION
     if format_name == "state_dict":
         loaded = model_from_weight_state_dict(model.tokenizer, state)
     else:
@@ -212,7 +211,7 @@ def test_thermal_checkpoint_roundtrip_preserves_layout_and_embeddings(
 def test_plain_checkpoint_uses_current_version_and_has_no_layout() -> None:
     model = create_test_model()
     state = model_to_tensor_state_dict(model)
-    assert state["embedder.version"].item() == LUXICAL_TWO_MODEL_FORMAT_VERSION
+    assert state["embedder.version"].item() == CURRENT_MODEL_FORMAT_VERSION
     assert "embedder.thermal_temperatures" not in state
     assert model_from_weight_state_dict(model.tokenizer, state).thermal_layout is None
 
@@ -220,13 +219,10 @@ def test_plain_checkpoint_uses_current_version_and_has_no_layout() -> None:
 def test_version_one_checkpoint_roundtrips_without_thermal_layout() -> None:
     model = create_test_model(legacy_embedding_relu=True)
     state = model_to_tensor_state_dict(model)
-    assert state["embedder.version"].item() == LEGACY_MODEL_FORMAT_VERSION
+    assert state["embedder.version"].item() == 1
     loaded = model_from_weight_state_dict(model.tokenizer, state)
     assert_same_model_state(model, loaded)
-    assert (
-        model_to_tensor_state_dict(loaded)["embedder.version"].item()
-        == LEGACY_MODEL_FORMAT_VERSION
-    )
+    assert model_to_tensor_state_dict(loaded)["embedder.version"].item() == 1
 
 
 def test_legacy_v1_rejects_thermal_layout() -> None:
@@ -247,7 +243,7 @@ def test_thermal_checkpoint_rejects_multidimensional_metadata() -> None:
     legacy_model = create_test_model(legacy_embedding_relu=True)
     legacy_state = model_to_tensor_state_dict(legacy_model)
     legacy_state["embedder.thermal_temperatures"] = torch.tensor([[0.01, 0.1, 0.3]])
-    legacy_state["embedder.version"] = torch.tensor([LEGACY_MODEL_FORMAT_VERSION])
+    legacy_state["embedder.version"] = torch.tensor([1])
     assert (
         model_from_weight_state_dict(
             legacy_model.tokenizer, legacy_state

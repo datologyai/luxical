@@ -82,7 +82,10 @@ STRATEGIES: tuple[Strategy, ...] = (
 
 
 def projector_output_dims(network: SparseToDenseNetwork) -> tuple[int, ...]:
-    return (network.embedding_tiers[0].embedding_dim, *network.mlp_dims)
+    return (
+        network.embedding_tiers[0].embedding_dim,
+        *(int(layer.shape[0]) for layer in network.dense_layers),
+    )
 
 
 def distillation_loss(

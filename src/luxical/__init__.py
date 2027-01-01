@@ -6,7 +6,7 @@ from .builders import (
     octave_embedding_tiers,
 )
 from .checkpoints import (
-    LUXICAL_TWO_MODEL_FORMAT_VERSION,
+    CURRENT_MODEL_FORMAT_VERSION,
     CheckpointSnapshot,
     load_model,
     save_checkpoint_snapshot,
@@ -17,10 +17,12 @@ from .lexical_features import LexicalFeatureExtractor
 from .model import LuxicalEmbeddingModel
 from .sparse_to_dense import (
     EmbeddingTierSpec,
+    QuantizedSparseTieredEmbeddingBag,
     ShardedCsrBatch,
     SparseTieredEmbeddingBag,
     SparseToDenseNetwork,
     TierCsrBatch,
+    TieredEmbeddingBag,
     shard_csr,
     tier_index_ranges,
 )
@@ -35,17 +37,19 @@ from .training import distillation_loss
 __all__ = [
     "__version__",
     "ArrowTokenizer",
+    "CURRENT_MODEL_FORMAT_VERSION",
     "CheckpointSnapshot",
     "EmbeddingTierSpec",
-    "LUXICAL_TWO_MODEL_FORMAT_VERSION",
     "LexicalFeatureExtractor",
     "LuxicalEmbeddingModel",
+    "QuantizedSparseTieredEmbeddingBag",
     "ShardedCsrBatch",
     "SparseTieredEmbeddingBag",
     "SparseToDenseNetwork",
     "ThermalBand",
     "ThermalEmbeddingLayout",
     "TierCsrBatch",
+    "TieredEmbeddingBag",
     "VocabularySelectionConfig",
     "load_arrow_tokenizer_from_file",
     "load_arrow_tokenizer_from_pretrained",

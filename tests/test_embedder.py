@@ -14,8 +14,7 @@ from luxical.builders import (
     octave_embedding_tiers,
 )
 from luxical.checkpoints import (
-    LEGACY_MODEL_FORMAT_VERSION,
-    LUXICAL_TWO_MODEL_FORMAT_VERSION,
+    CURRENT_MODEL_FORMAT_VERSION,
     load_model,
     model_from_weight_state_dict,
     model_to_tensor_state_dict,
@@ -25,7 +24,7 @@ from luxical.checkpoints import (
 )
 from luxical.lexical_features import LexicalFeatureExtractor
 from luxical.ngrams import NgramSummary
-from luxical.sparse_to_dense import EmbeddingTierSpec
+from luxical.sparse_to_dense import EmbeddingTierSpec, SparseTieredEmbeddingBag
 from tests.testing_utils import (
     assert_same_model_state,
     create_test_arrow_tokenizer,
@@ -159,7 +158,7 @@ def test_model_version_checking_for_legacy_npz(tmp_path) -> None:
 
     with np.load(legacy_path) as npzfile:
         saved_version = npzfile["version"].item()
-        assert saved_version == LEGACY_MODEL_FORMAT_VERSION
+        assert saved_version == 1
         bad_data = dict(npzfile.items())
     bad_data["version"] = np.array([999], dtype=np.int64)
     np.savez(bad_path, **bad_data)
@@ -192,6 +191,7 @@ def test_initialize_model_from_ngram_summary() -> None:
     assert model.lexical_feature_extractor.vocabulary_ngrams.shape[0] == 3
     assert model.lexical_feature_extractor.idf_values.shape[0] == 3
     assert len(model.lexical_feature_extractor.ngram_keys) == 3
+    assert isinstance(model.dense_projector.embedding_bag, SparseTieredEmbeddingBag)
     assert model.dense_projector.embedding_bag.tier_weights[0].T.shape == (5, 3)
     assert model.dense_projector.dense_layers[0].shape == (4, 5)
     assert np.all(model.lexical_feature_extractor.idf_values > 0)
@@ -255,6 +255,7 @@ def test_sharded_model_build_and_checkpoint_roundtrip(tmp_path) -> None:
     assert model.dense_projector.embedding_tiers == (
         EmbeddingTierSpec(vocab_size=5, embedding_dim=4, num_shards=3),
     )
+    assert isinstance(model.dense_projector.embedding_bag, SparseTieredEmbeddingBag)
     assert model.dense_projector.embedding_bag.tier_weights[0].shape == (5, 4)
     assert model.dense_projector.dense_layers[0].shape == (8, 12)
 
@@ -284,7 +285,7 @@ def test_sharded_model_build_and_checkpoint_roundtrip(tmp_path) -> None:
             model_from_weight_state_dict(model.tokenizer, bad_state)
 
 
-def test_tiered_model_v4_roundtrip_init_and_vocab_fitting(tmp_path) -> None:
+def test_tiered_model_v5_roundtrip_init_and_vocab_fitting(tmp_path) -> None:
     ngrams = np.array([[i] for i in range(1, 11)], dtype=np.uint32)
     counts = np.arange(1, 11, dtype=np.int64) * 10
     summary = NgramSummary(
@@ -314,10 +315,14 @@ def test_tiered_model_v4_roundtrip_init_and_vocab_fitting(tmp_path) -> None:
         EmbeddingTierSpec(vocab_size=3, embedding_dim=12, num_shards=2),
         EmbeddingTierSpec(vocab_size=2, embedding_dim=8, num_shards=2),
     )
-    assert model.dense_projector.mlp_dims == (16, 6)
+    assert tuple(
+        int(layer.shape[0]) for layer in model.dense_projector.dense_layers
+    ) == (16, 6)
     assert model.dense_projector.dense_layers[0].shape == (16, 40)
     state = model_to_tensor_state_dict(model)
-    assert int(state["embedder.version"].item()) == LUXICAL_TWO_MODEL_FORMAT_VERSION
+    assert int(state["embedder.version"].item()) == CURRENT_MODEL_FORMAT_VERSION
+    assert "embedder.ngram_keys" not in state
+    assert "embedder.ngram_vals" not in state
     assert "embedder.embedding_tier_specs" in state
     assert "embedder.embedding_tier_weight_0" in state
 
@@ -398,6 +403,7 @@ def test_snapshot_model_isolates_weights_from_mutations(tmp_path) -> None:
     texts = ["luxical sparse runtime", "dense model"]
     before = model.batch_embed_texts(texts)
     snap = snapshot_model(model)
+    assert isinstance(model.dense_projector.embedding_bag, SparseTieredEmbeddingBag)
     with torch.no_grad():
         model.dense_projector.embedding_bag.tier_weights[0].add_(5.0)
     save_checkpoint_snapshot(snap, tmp_path / "snap")
@@ -418,7 +424,6 @@ def test_model_convenience_properties_and_methods() -> None:
     assert (
         model.vocab_size == model.lexical_feature_extractor.vocabulary_ngrams.shape[0]
     )
-    assert model.max_ngram_length == model.lexical_feature_extractor.max_ngram_length
     assert model.device == torch.device("cpu")
 
     assert model.eval() is model
@@ -457,3 +462,78 @@ def test_oov_and_empty_texts_produce_unit_norm_embeddings() -> None:
         np.linalg.norm(embeddings, axis=1), np.ones(3), atol=1e-6
     )
     np.testing.assert_allclose(embeddings[0], embeddings[1], atol=1e-6)
+
+
+def test_quantized_u8_model_v5_checkpoint_roundtrip_and_v4_compat(tmp_path) -> None:
+    import torch
+
+    from luxical.checkpoints import (
+        EMBEDDING_TIER_BIAS_PREFIX,
+        EMBEDDING_TIER_SCALE_PREFIX,
+        EMBEDDING_TIER_WEIGHT_PREFIX,
+    )
+
+    f32_model = create_test_model()
+    # All non-legacy saves write slim v5 without redundant ngram hashes.
+    f32_v5_state = model_to_tensor_state_dict(f32_model)
+    assert int(f32_v5_state["embedder.version"].item()) == CURRENT_MODEL_FORMAT_VERSION
+    assert "embedder.ngram_keys" not in f32_v5_state
+    assert "embedder.ngram_vals" not in f32_v5_state
+
+    q_model = f32_model.with_quantized_embedding_bag()
+    assert q_model.dense_projector.embedding_bag.is_quantized
+    q_state = model_to_tensor_state_dict(q_model)
+    assert int(q_state["embedder.version"].item()) == CURRENT_MODEL_FORMAT_VERSION
+    assert "embedder.ngram_keys" not in q_state
+    assert "embedder.ngram_vals" not in q_state
+    assert q_state[f"embedder.{EMBEDDING_TIER_WEIGHT_PREFIX}_0"].dtype == torch.uint8
+    assert q_state[f"embedder.{EMBEDDING_TIER_SCALE_PREFIX}_0"].dtype == torch.float32
+    assert q_state[f"embedder.{EMBEDDING_TIER_BIAS_PREFIX}_0"].dtype == torch.float32
+
+    texts = ["luxical sparse runtime", "dense model", ""]
+    f32_emb = f32_model.batch_embed_texts(texts)
+    q_emb = q_model.batch_embed_texts(texts)
+    cosines = np.sum(f32_emb * q_emb, axis=1)
+    assert float(cosines.min()) > 0.999
+
+    # Model-level with_dequantized_embedding_bag() returns a trainable float32 model.
+    deq_model = q_model.with_dequantized_embedding_bag()
+    assert not deq_model.dense_projector.embedding_bag.is_quantized
+    deq_model.train(True)
+    np.testing.assert_allclose(
+        deq_model.batch_embed_texts(texts), q_emb, rtol=1e-5, atol=1e-5
+    )
+
+    # Local directory roundtrip (slim v5).
+    v5_dir = tmp_path / "v5_quantized"
+    save_model(q_model, v5_dir)
+    reloaded = load_model(v5_dir)
+    assert reloaded.dense_projector.embedding_bag.is_quantized
+    np.testing.assert_array_equal(reloaded.batch_embed_texts(texts), q_emb)
+
+    # fsspec memory:// roundtrip.
+    uri = f"memory://luxical-v5-{uuid.uuid4().hex}"
+    save_model(q_model, uri)
+    reloaded_mem = load_model(uri)
+    assert reloaded_mem.dense_projector.embedding_bag.is_quantized
+    np.testing.assert_array_equal(reloaded_mem.batch_embed_texts(texts), q_emb)
+
+    # Loading a legacy v4 checkpoint with embedding_bag_dtype=torch.uint8 quantizes on load.
+    ngram_keys = f32_model.lexical_feature_extractor.ngram_keys
+    ngram_vals = f32_model.lexical_feature_extractor.ngram_values
+    v4_state = dict(f32_v5_state)
+    v4_state["embedder.version"] = torch.tensor([4], dtype=torch.int64)
+    v4_state["embedder.ngram_keys"] = torch.from_numpy(ngram_keys)
+    v4_state["embedder.ngram_vals"] = torch.from_numpy(ngram_vals)
+    loaded_q_from_v4 = model_from_weight_state_dict(
+        f32_model.tokenizer, v4_state, embedding_bag_dtype=torch.uint8
+    )
+    assert loaded_q_from_v4.dense_projector.embedding_bag.is_quantized
+    np.testing.assert_array_equal(loaded_q_from_v4.batch_embed_texts(texts), q_emb)
+
+    # Loading a v5 quantized checkpoint with explicit float32 dequantizes cleanly.
+    dequantized = load_model(v5_dir, embedding_bag_dtype=torch.float32)
+    assert not dequantized.dense_projector.embedding_bag.is_quantized
+    np.testing.assert_allclose(
+        dequantized.batch_embed_texts(texts), q_emb, rtol=1e-5, atol=1e-5
+    )

@@ -4,7 +4,7 @@ authors = [
     { name = "Luke Merrick", email = "luke@datology.ai" },
     { name = "DatologyAI Team" },
 ]
-version = "0.4.0"
+version = "0.4.3"
 description = "Embedding model evaluation package"
 readme = "README.md"
 license = "Apache-2.0"

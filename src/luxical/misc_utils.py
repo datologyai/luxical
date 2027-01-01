@@ -15,8 +15,6 @@ import torch
 from numpy.typing import NDArray
 from scipy.sparse import csr_matrix
 
-from luxical._native import uniform_scalar_quantize_u8
-
 logger = logging.getLogger(__name__)
 
 
@@ -62,23 +60,6 @@ def find_project_root(marker: str = ".git") -> Path:
         if (parent / marker).exists():
             return parent
     raise FileNotFoundError(f"Could not find project root from {current_path}")
-
-
-def fast_8bit_uniform_scalar_quantize(
-    emb_matrix: NDArray[np.float32], limit: float
-) -> NDArray[np.uint8]:
-    assert limit > 0
-    return uniform_scalar_quantize_u8(
-        np.ascontiguousarray(emb_matrix, dtype=np.float32), float(limit)
-    )
-
-
-def dequantize_8bit_uniform_scalar_quantized(
-    emb_quantized: NDArray[np.uint8], limit: float
-) -> NDArray[np.float32]:
-    assert limit > 0
-    bin_width = 2 * limit / 255
-    return -np.float32(limit) + np.float32(bin_width) * emb_quantized
 
 
 def stream_id_text_pairs_from_parquet(
