@@ -2,10 +2,8 @@ from __future__ import annotations
 
 import uuid
 
-import numba
 import numpy as np
 import pytest
-from numba.typed import Dict as NumbaTypedDict
 
 from luxical.builders import (
     DEFAULT_EMBEDDING_INIT_NORM,
@@ -21,13 +19,11 @@ from luxical.checkpoints import (
     load_model,
     model_from_weight_state_dict,
     model_to_tensor_state_dict,
-    pack_integer_dict,
     save_checkpoint_snapshot,
     save_model,
     snapshot_model,
-    unpack_integer_dict,
 )
-from luxical.lexical_features import _fast_tfidf_transform
+from luxical.lexical_features import LexicalFeatureExtractor
 from luxical.ngrams import NgramSummary
 from luxical.sparse_to_dense import EmbeddingTierSpec
 from tests.testing_utils import (
@@ -38,34 +34,20 @@ from tests.testing_utils import (
 )
 
 
-def test_numba_dict_serialization() -> None:
-    d = NumbaTypedDict.empty(numba.types.int64, numba.types.uint32)
-    d[12345] = np.uint32(100)
-    d[67890] = np.uint32(200)
-    d[123] = np.uint32(50)
-    keys, values = unpack_integer_dict(d)
-    reconstructed_d = pack_integer_dict(keys, values)
-    assert reconstructed_d == d
-
-
 def test_tfidf_computation() -> None:
-    bow_data = np.array([2, 1, 1, 3], dtype=np.int32)
-    bow_indices = np.array([0, 2, 0, 1], dtype=np.int32)
-    bow_indptr = np.array([0, 2, 4], dtype=np.int32)
+    vocab = np.array([[1], [2], [3]], dtype=np.uint32)
     idf_values = np.array([0.5, 1.0, 2.0], dtype=np.float32)
+    extractor = LexicalFeatureExtractor.from_vocabulary_ngrams(vocab, idf_values)
+    docs = [
+        np.array([1, 1, 3], dtype=np.uint32),
+        np.array([1, 2, 2, 2], dtype=np.uint32),
+    ]
+    tfidf = extractor.transform(docs).to_dense().numpy()
 
-    tfidf_data = np.empty_like(bow_data, dtype=np.float32)
-    _fast_tfidf_transform(
-        bow_data=bow_data,
-        bow_indices=bow_indices,
-        bow_indptr=bow_indptr,
-        idf_values=idf_values,
-        tfidf_data=tfidf_data,
-        l2_normalize=True,
-    )
-
-    expected_doc1 = np.array([1.0, 2.0]) / np.linalg.norm([1.0, 2.0])
-    np.testing.assert_allclose(tfidf_data[:2], expected_doc1, rtol=1e-5)
+    expected_doc1 = np.array([1.0, 0.0, 2.0]) / np.linalg.norm([1.0, 2.0])
+    expected_doc2 = np.array([0.5, 3.0, 0.0]) / np.linalg.norm([0.5, 3.0])
+    np.testing.assert_allclose(tfidf[0], expected_doc1, rtol=1e-5)
+    np.testing.assert_allclose(tfidf[1], expected_doc2, rtol=1e-5)
 
 
 def test_shared_tensor_state_dict_roundtrip() -> None:
@@ -209,7 +191,7 @@ def test_initialize_model_from_ngram_summary() -> None:
 
     assert model.lexical_feature_extractor.vocabulary_ngrams.shape[0] == 3
     assert model.lexical_feature_extractor.idf_values.shape[0] == 3
-    assert len(model.lexical_feature_extractor.ngram_index_by_hash) == 3
+    assert len(model.lexical_feature_extractor.ngram_keys) == 3
     assert model.dense_projector.embedding_bag.tier_weights[0].T.shape == (5, 3)
     assert model.dense_projector.dense_layers[0].shape == (4, 5)
     assert np.all(model.lexical_feature_extractor.idf_values > 0)

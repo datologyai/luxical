@@ -15,28 +15,35 @@ help:
 setup-dev:
     uv sync --dev --group misc
 
-# Run tests
+# Rebuild the native Rust extension in-place (release mode)
+build-native:
+    uv run maturin develop --release
+
+# Run Rust and Python tests
 test:
+    @echo "Running Rust tests..."
+    cargo test
     @echo "Running Python tests..."
     uv run pytest tests/ -v
-    # @echo "Running Rust tests..."  # Currently no rust tests.
-    # cd arrow_tokenize && cargo test
     @echo "✅ All tests passed!"
 
 # Clean build artifacts
 clean:
     @echo "Cleaning build artifacts..."
     rm -rf dist/
-    rm -rf arrow_tokenize/dist/
-    rm -rf arrow_tokenize/target/
+    rm -rf target/
     rm -rf build/
     rm -rf src/luxical.egg-info/
+    rm -f src/luxical/_native*.so src/luxical/_native*.pyd
     find . -name "*.pyc" -delete
     find . -name "__pycache__" -delete
     @echo "✅ Clean complete!"
 
 # Lint, format, and type check (one command)
 lint:
+    # Rust format & clippy
+    cargo fmt --check
+    cargo clippy --all-targets -- -D warnings
     # Auto-format
     uv run ruff format .
     # Lint and auto-fix where safe
@@ -45,59 +52,42 @@ lint:
     uv run pyright
     uv run pyright -p projects/eval_luxical/pyproject.toml
 
-## Arrow Tokenize Compilation (macos and Linux only for now) ##
+## Native Wheel Compilation (abi3-py311: 4 wheels cover CPython 3.11+) ##
 
-# macOS wheel targets (x86_64 just in case)
+# macOS wheel targets
 MACOS_TARGETS := "aarch64-apple-darwin x86_64-apple-darwin"
 
-# Build arrow_tokenize abi3 wheels for macOS locally (covers CPython 3.11+)
-build-arrow-tokenize-macos-local:
+# Build abi3-py311 wheels for macOS locally
+build-luxical-macos-local:
     #!/usr/bin/env bash
     set -euo pipefail
-    echo "Building cp311-abi3 wheels for macOS locally (covers CPython 3.11–3.14)..."
-    cd arrow_tokenize
+    echo "Building abi3-py311 luxical wheels for macOS locally..."
     for TARGET in {{ MACOS_TARGETS }}; do
-    echo "==> Building abi3 wheel on $TARGET"
-    uv run \
-      -p 3.11 \
-      --group build \
-      maturin build \
-      --release \
-      --target="$TARGET" \
-      --compatibility off
+      echo "==> Building for $TARGET"
+      uv run maturin build --release --target "$TARGET" --compatibility off -o dist
     done
-    echo "✅ MacOS abi3 wheels built in arrow_tokenize/target/wheels/!"
+    echo "✅ macOS wheels built in dist/!"
 
-# Build Linux abi3 wheels for multiple architectures using Docker (covers CPython 3.11+)
-build-arrow-tokenize-linux-cross:
+# Build abi3-py311 Linux wheels for x86_64 and aarch64 using Docker
+build-luxical-linux-cross:
     #!/usr/bin/env bash
     set -euo pipefail
-    echo "🐧 Building Linux cp311-abi3 wheels for x86_64 and aarch64 via ghcr.io/pyo3/maturin docker image..."
-    echo "==> Building abi3 wheel (x86_64)..."
-    docker run --rm -v $(pwd)/arrow_tokenize:/io --platform linux/amd64 ghcr.io/pyo3/maturin build --release -i python3.11 --target x86_64-unknown-linux-gnu
-    echo "==> Building abi3 wheel (aarch64)..."
-    docker run --rm -v $(pwd)/arrow_tokenize:/io --platform linux/arm64 ghcr.io/pyo3/maturin build --release -i python3.11 --target aarch64-unknown-linux-gnu
-    echo "✅ Linux cross-compilation complete! Wheels in arrow_tokenize/target/wheels/"
+    echo "Building abi3-py311 Linux wheels for x86_64 and aarch64 via ghcr.io/pyo3/maturin..."
+    docker run --rm -v $(pwd):/io --platform linux/amd64 ghcr.io/pyo3/maturin build --release -i python3.11 --target x86_64-unknown-linux-gnu -o /io/dist
+    docker run --rm -v $(pwd):/io --platform linux/arm64 ghcr.io/pyo3/maturin build --release -i python3.11 --target aarch64-unknown-linux-gnu -o /io/dist
+    echo "✅ Linux wheels built in dist/!"
 
-## Luxical/combined Compilation ##
-
-# Build the luxical wheel
+# Build the luxical wheel for the current platform
 build-luxical:
     @echo "Building luxical locally..."
     uv build --wheel
-    @echo "✅ Luxical local wheels built!"
+    @echo "✅ Luxical local wheel built!"
 
-# Build all arrow_tokenize wheels
-build-arrow-tokenize: build-arrow-tokenize-macos-local build-arrow-tokenize-linux-cross
+# Build all luxical wheels (macOS + Linux)
+build-all-wheels: build-luxical-macos-local build-luxical-linux-cross
 
-# Publish arrow tokenize wheels to PyPI
-publish-wheel-arrow-tokenize:
-    @echo "Publishing arrow_tokenize wheels to PyPI..."
-    uv run twine upload arrow_tokenize/target/wheels/*
-    @echo "✅ arrow_tokenize wheels published!"
-
-# Publish luxical wheel to PyPI
+# Publish luxical wheels to PyPI
 publish-wheel-luxical:
-    @echo "Publishing luxical wheel to PyPI..."
+    @echo "Publishing luxical wheels to PyPI..."
     uv run twine upload dist/*
-    @echo "✅ luxical wheel published!"
+    @echo "✅ luxical wheels published!"

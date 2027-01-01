@@ -5,7 +5,7 @@ from unittest.mock import Mock
 
 import fsspec
 
-from arrow_tokenize import ArrowTokenizer
+from luxical._native import ArrowTokenizer
 from luxical.tokenization import load_arrow_tokenizer_from_file
 from tests.testing_utils import create_test_arrow_tokenizer
 

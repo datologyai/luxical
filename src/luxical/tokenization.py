@@ -2,7 +2,7 @@ from pathlib import Path
 
 from huggingface_hub import hf_hub_download
 
-from arrow_tokenize import ArrowTokenizer
+from luxical._native import ArrowTokenizer
 from luxical.misc_utils import open_text_path
 
 

@@ -2,16 +2,16 @@ name: CI
 
 on:
   push:
-    branches: [ main ]
+    branches: [main]
   pull_request:
-    types: [ opened, synchronize, reopened, ready_for_review ]
+    types: [opened, synchronize, reopened, ready_for_review]
 
 jobs:
   test:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        python-version: [ "3.11", "3.12", "3.13", "3.14" ]
+        python-version: ["3.11", "3.12", "3.13", "3.14"]
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -23,7 +23,7 @@ jobs:
 
       - name: Install Rust toolchain (rustup)
         # tokenizers v1 depends on crates that need Rust >= 1.89, newer than the apt package.
-        run: rustup toolchain install stable --profile minimal
+        run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
 
       - name: Set up uv
         uses: astral-sh/setup-uv@v6
@@ -40,6 +40,9 @@ jobs:
 
       - name: Lint, format, typecheck
         run: just lint
+
+      - name: Run Rust tests
+        run: cargo test
 
       - name: Run root tests
         run: uv run pytest tests -q

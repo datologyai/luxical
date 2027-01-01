@@ -1,0 +1,27 @@
+[package]
+name = "luxical-native"
+version = "2.0.0"
+edition = "2021"
+
+[lib]
+name = "_native"
+path = "rust/src/lib.rs"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = []
+extension-module = ["pyo3/extension-module"]
+
+[dependencies]
+tokenizers = { version = "1.0.0-rc.5", features = ["regex"] }
+pyo3 = { version = "0.24.1", features = ["abi3-py311"] }
+numpy = "0.24.0"
+arrow = { version = "55.1.0", features = ["pyarrow"] }
+arrow-array = "55.1.0"
+arrow-data = "55.1.0"
+rayon = "1.10.0"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+opt-level = 3

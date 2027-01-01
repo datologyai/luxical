@@ -4,13 +4,10 @@ from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TypeVar
 
 import fsspec
-import numba
 import numpy as np
 import torch
-from numba.typed import Dict as NumbaTypedDict
 from numpy.typing import NDArray
 from safetensors.torch import load as load_safetensors_bytes
 from safetensors.torch import save as save_safetensors_bytes
@@ -39,9 +36,6 @@ EMBEDDING_TIER_SPECS_KEY = "embedding_tier_specs"
 EMBEDDING_TIER_WEIGHT_PREFIX = "embedding_tier_weight"
 NUM_MLP_LAYERS_KEY = "num_mlp_layers"
 MLP_LAYER_PREFIX = "mlp_layer"
-
-T_IntDictKey = TypeVar("T_IntDictKey", np.int32, np.int64)
-T_IntDictValue = TypeVar("T_IntDictValue", np.int32, np.int64, np.uint32)
 
 
 @dataclass(frozen=True)
@@ -118,7 +112,8 @@ def _build_legacy_v1_model(
         tokenizer=tokenizer,
         lexical_feature_extractor=LexicalFeatureExtractor(
             vocabulary_ngrams=vocabulary_ngrams,
-            ngram_index_by_hash=pack_integer_dict(ngram_keys, ngram_values),
+            ngram_keys=ngram_keys,
+            ngram_values=ngram_values,
             idf_values=idf_values,
         ),
         dense_projector=dense,
@@ -189,8 +184,8 @@ def model_from_weight_state_dict(
         )
 
     vocabulary_ngrams = _cpu_tensor(state_dict, "recognized_ngrams").numpy().copy()
-    ngram_keys = _cpu_tensor(state_dict, "ngram_keys").numpy()
-    ngram_values = _cpu_tensor(state_dict, "ngram_vals").numpy()
+    ngram_keys = _cpu_tensor(state_dict, "ngram_keys").numpy().copy()
+    ngram_values = _cpu_tensor(state_dict, "ngram_vals").numpy().copy()
     idf_tensor = _cpu_tensor(state_dict, "idf_values")
     if idf_tensor.dtype != torch.float32:
         raise ValueError(
@@ -244,7 +239,8 @@ def model_from_weight_state_dict(
         tokenizer=tokenizer,
         lexical_feature_extractor=LexicalFeatureExtractor(
             vocabulary_ngrams=vocabulary_ngrams,
-            ngram_index_by_hash=pack_integer_dict(ngram_keys, ngram_values),
+            ngram_keys=ngram_keys,
+            ngram_values=ngram_values,
             idf_values=idf_values,
         ),
         dense_projector=dense,
@@ -377,49 +373,3 @@ def _dense_layers_as_numpy(network: SparseToDenseNetwork) -> list[NDArray[np.flo
         .numpy()
         for layer in logical_layers
     ]
-
-
-def unpack_integer_dict(
-    integer_dict: NumbaTypedDict[T_IntDictKey, T_IntDictValue],
-) -> tuple[NDArray[T_IntDictKey], NDArray[T_IntDictValue]]:
-    key_dtype = numba.np.numpy_support.as_dtype(integer_dict._numba_type_.key_type)  # type: ignore[attr-defined]
-    value_dtype = numba.np.numpy_support.as_dtype(integer_dict._numba_type_.value_type)  # type: ignore[attr-defined]
-    keys = np.empty(len(integer_dict), dtype=key_dtype)
-    values = np.empty(len(integer_dict), dtype=value_dtype)
-    _unpack_integer_dict_numba(integer_dict, keys, values)  # type: ignore[arg-type]
-    return keys, values  # type: ignore[return-value]
-
-
-@numba.njit
-def _unpack_integer_dict_numba(
-    integer_dict: NumbaTypedDict[T_IntDictKey, T_IntDictValue],
-    keys: NDArray[T_IntDictKey],
-    values: NDArray[T_IntDictValue],
-) -> None:
-    for index, (key, value) in enumerate(integer_dict.items()):
-        keys[index] = key
-        values[index] = value
-
-
-def pack_integer_dict(
-    keys: NDArray[T_IntDictKey], values: NDArray[T_IntDictValue]
-) -> NumbaTypedDict[T_IntDictKey, T_IntDictValue]:
-    if len(keys) != len(values):
-        raise ValueError("Keys and values must have matching lengths.")
-    integer_dict = NumbaTypedDict.empty(
-        key_type=numba.from_dtype(keys.dtype),
-        value_type=numba.from_dtype(values.dtype),
-        n_keys=len(keys),
-    )
-    _pack_integer_dict_numba(integer_dict, keys, values)
-    return integer_dict
-
-
-@numba.njit
-def _pack_integer_dict_numba(
-    integer_dict: NumbaTypedDict[T_IntDictKey, T_IntDictValue],
-    keys: NDArray[T_IntDictKey],
-    values: NDArray[T_IntDictValue],
-) -> None:
-    for key, value in zip(keys, values):
-        integer_dict[key] = value

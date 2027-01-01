@@ -11,5 +11,10 @@ dist/
 wheels/
 *.egg-info
 
+# Rust / maturin build artifacts
+target/
+src/luxical/_native*.so
+src/luxical/_native*.pyd
+
 # Virtual environments
 .venv
