@@ -11,6 +11,8 @@ import torch
 from luxical.misc_utils import (
     csr_matrix_from_torch,
     csr_matrix_to_torch,
+    dequantize_8bit_uniform_scalar_quantized,
+    fast_8bit_uniform_scalar_quantize,
     l2_normalize,
     normalize_inplace,
     numpy_ndarray_to_pyarrow_fixed_size_list_array,
@@ -153,3 +155,27 @@ def test_normalize_inplace_maps_zero_rows_to_uniform_unit_vector() -> None:
         atol=1e-6,
     )
     npt.assert_allclose(np.linalg.norm(matrix, axis=1), np.ones(2), atol=1e-6)
+
+
+def test_fast_8bit_uniform_scalar_quantize_matches_reference() -> None:
+    rng = np.random.default_rng(42)
+    # Exercise both serial (small) and Rayon parallel (>= 32K elements) paths plus clamping.
+    for shape in [(0, 8), (5, 7), (512, 128)]:
+        emb = rng.uniform(-1.2, 1.2, size=shape).astype(np.float32)
+        limit = 0.5
+        got = fast_8bit_uniform_scalar_quantize(emb, limit)
+        bin_width = 2.0 * limit / 255.0
+        expected = np.rint(
+            np.clip(emb.astype(np.float64) + limit, 0.0, 2.0 * limit) / bin_width
+        ).astype(np.uint8)
+        assert got.dtype == np.uint8
+        assert got.shape == shape
+        npt.assert_array_equal(got, expected)
+
+    deq = dequantize_8bit_uniform_scalar_quantized(
+        fast_8bit_uniform_scalar_quantize(
+            np.array([[-0.5, 0.0, 0.5]], dtype=np.float32), 0.5
+        ),
+        0.5,
+    )
+    npt.assert_allclose(deq, np.array([[-0.5, 0.0, 0.5]], dtype=np.float32), atol=0.005)

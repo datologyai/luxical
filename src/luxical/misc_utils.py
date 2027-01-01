@@ -15,6 +15,8 @@ import torch
 from numpy.typing import NDArray
 from scipy.sparse import csr_matrix
 
+from luxical._native import uniform_scalar_quantize_u8
+
 logger = logging.getLogger(__name__)
 
 
@@ -66,11 +68,9 @@ def fast_8bit_uniform_scalar_quantize(
     emb_matrix: NDArray[np.float32], limit: float
 ) -> NDArray[np.uint8]:
     assert limit > 0
-    bin_width = 2.0 * limit / 255.0
-    clipped = np.clip(
-        emb_matrix.astype(np.float64, copy=False) + limit, 0.0, 2.0 * limit
+    return uniform_scalar_quantize_u8(
+        np.ascontiguousarray(emb_matrix, dtype=np.float32), float(limit)
     )
-    return np.rint(clipped / bin_width).astype(np.uint8)
 
 
 def dequantize_8bit_uniform_scalar_quantized(

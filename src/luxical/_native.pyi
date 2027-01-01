@@ -94,3 +94,7 @@ def shard_csr_tiers(
     values: NDArray[np.float32],
     tier_specs: Sequence[TierSpecTuple],
 ) -> ShardedCsrTuple: ...
+def uniform_scalar_quantize_u8(
+    emb_matrix: NDArray[np.float32],
+    limit: float,
+) -> NDArray[np.uint8]: ...

@@ -403,6 +403,54 @@ fn merge_ngram_summaries<'py>(
     Ok((ngs_2d, PyArray1::from_vec(py, out_counts), collisions))
 }
 
+/// Fused parallel 8-bit uniform scalar quantization of a 2D `float32` matrix in `[-limit, limit]`.
+///
+/// Allocates only the `uint8` output buffer (`1 byte/elem`) and matches `np.rint` round-half-to-even.
+#[pyfunction]
+fn uniform_scalar_quantize_u8<'py>(
+    py: Python<'py>,
+    emb_matrix: PyReadonlyArray2<'_, f32>,
+    limit: f64,
+) -> PyResult<Bound<'py, PyArray2<u8>>> {
+    use rayon::prelude::*;
+
+    if !(limit > 0.0 && limit.is_finite()) {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "limit must be finite and > 0.",
+        ));
+    }
+    let shape = emb_matrix.shape();
+    let (rows, cols) = (shape[0], shape[1]);
+    let src = emb_matrix.as_slice().map_err(|_| {
+        pyo3::exceptions::PyValueError::new_err("emb_matrix must be C-contiguous 2D float32.")
+    })?;
+
+    let out = py.allow_threads(|| {
+        const CHUNK: usize = 16_384;
+        let max_val = 2.0 * limit;
+        let bin_width = max_val / 255.0;
+        let mut out = vec![0u8; src.len()];
+        let quantize_chunk = |dst_chunk: &mut [u8], src_chunk: &[f32]| {
+            for (d, &v) in dst_chunk.iter_mut().zip(src_chunk.iter()) {
+                let clipped = (v as f64 + limit).clamp(0.0, max_val);
+                *d = (clipped / bin_width).round_ties_even() as u8;
+            }
+        };
+        if src.len() >= CHUNK * 2 {
+            out.par_chunks_mut(CHUNK)
+                .zip(src.par_chunks(CHUNK))
+                .for_each(|(dst_chunk, src_chunk)| quantize_chunk(dst_chunk, src_chunk));
+        } else {
+            quantize_chunk(&mut out, src);
+        }
+        out
+    });
+
+    PyArray1::from_vec(py, out)
+        .reshape([rows, cols])
+        .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))
+}
+
 #[pymodule]
 fn _native(_py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<ArrowTokenizer>()?;
@@ -411,6 +459,7 @@ fn _native(_py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(hash_ngrams, m)?)?;
     m.add_function(wrap_pyfunction!(shard_csr_tiers, m)?)?;
     m.add_function(wrap_pyfunction!(merge_ngram_summaries, m)?)?;
+    m.add_function(wrap_pyfunction!(uniform_scalar_quantize_u8, m)?)?;
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     Ok(())
 }
