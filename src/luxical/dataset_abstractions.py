@@ -39,98 +39,6 @@ _OBSTORE_CACHE_LOCK = threading.Lock()
 _OBSTORE_CACHE: dict[str, Any] = {}
 
 
-def _load_obstore() -> Any | None:
-    try:
-        import obstore
-    except ImportError:
-        return None
-    return obstore
-
-
-def _split_object_store_uri(uri: str) -> tuple[str, str] | None:
-    parsed = urlsplit(uri)
-    scheme = parsed.scheme.lower()
-    if scheme not in _OBJECT_STORE_SCHEMES or not parsed.netloc:
-        return None
-    return f"{scheme}://{parsed.netloc}", parsed.path.lstrip("/")
-
-
-def _is_local_path(path: str) -> bool:
-    return urlsplit(path).scheme.lower() in ("", "file")
-
-
-def _local_path_from_uri(path: str) -> Path:
-    parsed = urlsplit(path)
-    if parsed.scheme.lower() == "file":
-        return Path(unquote(parsed.path))
-    return Path(path)
-
-
-def _get_obstore(bucket_url: str) -> Any:
-    with _OBSTORE_CACHE_LOCK:
-        store = _OBSTORE_CACHE.get(bucket_url)
-        if store is None:
-            obstore = _load_obstore()
-            if obstore is None:
-                raise RuntimeError("obstore is not installed.")
-            store = obstore.store.from_url(bucket_url)
-            _OBSTORE_CACHE[bucket_url] = store
-        return store
-
-
-def _read_parquet_num_rows_obstore(
-    obstore_mod: Any,
-    store: Any,
-    key: str,
-    *,
-    footer_prefetch_bytes: int = DEFAULT_FOOTER_PREFETCH_BYTES,
-) -> int:
-    tail = bytes(
-        obstore_mod.get(
-            store, key, options={"range": {"suffix": footer_prefetch_bytes}}
-        ).bytes()
-    )
-    if len(tail) < 8 or tail[-4:] != b"PAR1":
-        raise ValueError(f"Invalid Parquet footer in {key!r}")
-    footer_len = struct.unpack("<I", tail[-8:-4])[0]
-    need = footer_len + 8
-    if len(tail) < need:
-        tail = bytes(
-            obstore_mod.get(store, key, options={"range": {"suffix": need}}).bytes()
-        )
-    return int(pq.read_metadata(pa.BufferReader(b"PAR1" + tail[-need:])).num_rows)
-
-
-def _read_parquet_num_rows(path: str) -> int:
-    if _is_local_path(path):
-        with pq.ParquetFile(_local_path_from_uri(path)) as pqf:
-            return int(pqf.metadata.num_rows)
-    split = _split_object_store_uri(path)
-    obstore = _load_obstore() if split is not None else None
-    if split is not None and obstore is not None:
-        bucket_url, key = split
-        return _read_parquet_num_rows_obstore(obstore, _get_obstore(bucket_url), key)
-    with open_binary_path(path, "rb") as f:
-        return int(pq.ParquetFile(f).metadata.num_rows)
-
-
-def download_file_to_local(src: str, dst: str) -> int:
-    """Copy a remote URI to ``dst`` using ``obstore`` when available, falling back to ``fsspec``."""
-    split = _split_object_store_uri(src)
-    obstore = _load_obstore() if split is not None else None
-    if split is not None and obstore is not None:
-        bucket_url, key = split
-        store = _get_obstore(bucket_url)
-        result = obstore.get(store, key)
-        with open(dst, "wb") as dst_file:
-            for chunk in result.stream(min_chunk_size=DEFAULT_DOWNLOAD_CHUNK_BYTES):
-                dst_file.write(chunk)
-        return os.path.getsize(dst)
-    with open_binary_path(src, "rb") as src_file, open(dst, "wb") as dst_file:
-        shutil.copyfileobj(src_file, dst_file)
-    return os.path.getsize(dst)
-
-
 class ManyParquetFileDataset:
     """A collection of Parquet shards with overlapped staging and streaming reads."""
 
@@ -155,25 +63,60 @@ class ManyParquetFileDataset:
         self._rows_counted = count_rows
         self.row_counts: list[int] = []
 
-        if count_rows:
-            logger.info(
-                f"Initializing dataset {self._log_id} from {self.pq_paths[0]}, ..."
-            )
-            workers = min(max_workers, len(self.pq_paths))
-            if workers == 1:
-                self.row_counts = [_read_parquet_num_rows(p) for p in self.pq_paths]
-            else:
-                with ThreadPoolExecutor(max_workers=workers) as pool:
-                    self.row_counts = list(
-                        tqdm(
-                            pool.map(_read_parquet_num_rows, self.pq_paths),
-                            total=len(self.pq_paths),
-                            desc="Counting rows in input files",
-                        )
+        if not count_rows:
+            return
+
+        # Count rows per shard from Parquet footers in parallel. For object-store URIs
+        # with obstore installed, a single suffix range GET fetches the footer in 1 RPC
+        # (falling back to a second range GET only if the footer exceeds 64 KiB).
+        logger.info(f"Initializing dataset {self._log_id} from {self.pq_paths[0]}, ...")
+
+        def read_num_rows(path: str) -> int:
+            local = _as_local_path(path)
+            if local is not None:
+                with pq.ParquetFile(local) as pqf:
+                    return int(pqf.metadata.num_rows)
+            resolved = _resolve_obstore(path)
+            if resolved is not None:
+                obstore_mod, store, key = resolved
+                tail = bytes(
+                    obstore_mod.get(
+                        store,
+                        key,
+                        options={"range": {"suffix": DEFAULT_FOOTER_PREFETCH_BYTES}},
+                    ).bytes()
+                )
+                if len(tail) < 8 or tail[-4:] != b"PAR1":
+                    raise ValueError(f"Invalid Parquet footer in {key!r}")
+                footer_len = struct.unpack("<I", tail[-8:-4])[0]
+                need = footer_len + 8
+                if len(tail) < need:
+                    tail = bytes(
+                        obstore_mod.get(
+                            store, key, options={"range": {"suffix": need}}
+                        ).bytes()
                     )
-            logger.info(
-                f"Dataset {self._log_id} initialized. Total row count: {len(self):,d}"
-            )
+                return int(
+                    pq.read_metadata(pa.BufferReader(b"PAR1" + tail[-need:])).num_rows
+                )
+            with open_binary_path(path, "rb") as f:
+                return int(pq.ParquetFile(f).metadata.num_rows)
+
+        workers = min(max_workers, len(self.pq_paths))
+        if workers == 1:
+            self.row_counts = [read_num_rows(p) for p in self.pq_paths]
+        else:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                self.row_counts = list(
+                    tqdm(
+                        pool.map(read_num_rows, self.pq_paths),
+                        total=len(self.pq_paths),
+                        desc="Counting rows in input files",
+                    )
+                )
+        logger.info(
+            f"Dataset {self._log_id} initialized. Total row count: {len(self):,d}"
+        )
 
     def __len__(self) -> int:
         if not self._rows_counted:
@@ -240,20 +183,6 @@ class ManyParquetFileDataset:
                     yield batch
 
 
-def _file_order(n_files: int, shuffle_files_with_seed: int | None) -> list[int]:
-    if shuffle_files_with_seed is None:
-        return list(range(n_files))
-    rng = np.random.default_rng(seed=shuffle_files_with_seed)
-    return [int(i) for i in rng.permutation(n_files)]
-
-
-def _stage_one_file(
-    download_file: Callable[[str, str], object], src: str, dst: Path
-) -> int:
-    download_file(src, str(dst))
-    return dst.stat().st_size
-
-
 def iter_staged_file_tuples(
     *datasets: ManyParquetFileDataset,
     shuffle_files_with_seed: int | None = None,
@@ -272,6 +201,7 @@ def iter_staged_file_tuples(
     if prefetch < 0:
         raise ValueError(f"prefetch must be >= 0, got {prefetch}")
 
+    # Validate alignment across all datasets before starting any I/O.
     n_files = len(datasets[0].pq_paths)
     for ds in datasets[1:]:
         if len(ds.pq_paths) != n_files:
@@ -288,13 +218,20 @@ def iter_staged_file_tuples(
                 f"Dataset shard row counts differ: {datasets[0].row_counts} vs {ds.row_counts}"
             )
 
+    # Fast path when every shard across every dataset is already local.
     order = _file_order(n_files, shuffle_files_with_seed)
-    has_remote = any(not _is_local_path(p) for ds in datasets for p in ds.pq_paths)
+    has_remote = any(_as_local_path(p) is None for ds in datasets for p in ds.pq_paths)
     if not has_remote:
         for idx in order:
-            yield tuple(_local_path_from_uri(ds.pq_paths[idx]) for ds in datasets)
+            yield tuple(
+                local
+                for ds in datasets
+                if (local := _as_local_path(ds.pq_paths[idx])) is not None
+            )
         return
 
+    # Stage remote shard tuples in a bounded prefetch window on background threads,
+    # unlinking each tuple's temporary files as soon as the consumer advances.
     max_workers = max(1, len(datasets) * max(1, prefetch))
     max_in_flight = prefetch + 1
     with (
@@ -302,6 +239,12 @@ def iter_staged_file_tuples(
         ThreadPoolExecutor(max_workers=max_workers) as executor,
     ):
         tmp_root = Path(tmp_dir)
+
+        def stage_file(
+            download_file: Callable[[str, str], object], src: str, dst: Path
+        ) -> int:
+            download_file(src, str(dst))
+            return dst.stat().st_size
 
         def submit_tuple(
             pos: int, idx: int
@@ -312,14 +255,15 @@ def iter_staged_file_tuples(
             t0 = perf_counter()
             for ds_idx, ds in enumerate(datasets):
                 src = ds.pq_paths[idx]
-                if _is_local_path(src):
-                    paths.append(_local_path_from_uri(src))
+                local = _as_local_path(src)
+                if local is not None:
+                    paths.append(local)
                 else:
                     dst = tmp_root / f"{pos:06d}-{ds_idx}.parquet"
                     paths.append(dst)
                     temp_paths.append(dst)
                     futures.append(
-                        executor.submit(_stage_one_file, ds.download_file, src, dst)
+                        executor.submit(stage_file, ds.download_file, src, dst)
                     )
             return tuple(paths), temp_paths, futures, t0
 
@@ -363,3 +307,53 @@ def iter_staged_file_tuples(
             for _, _, futures, _ in in_flight:
                 for f in futures:
                     f.cancel()
+
+
+def download_file_to_local(src: str, dst: str) -> int:
+    """Copy a remote URI to ``dst`` using ``obstore`` when available, falling back to ``fsspec``."""
+    resolved = _resolve_obstore(src)
+    if resolved is not None:
+        obstore_mod, store, key = resolved
+        result = obstore_mod.get(store, key)
+        with open(dst, "wb") as dst_file:
+            for chunk in result.stream(min_chunk_size=DEFAULT_DOWNLOAD_CHUNK_BYTES):
+                dst_file.write(chunk)
+        return os.path.getsize(dst)
+    with open_binary_path(src, "rb") as src_file, open(dst, "wb") as dst_file:
+        shutil.copyfileobj(src_file, dst_file)
+    return os.path.getsize(dst)
+
+
+def _as_local_path(path: str) -> Path | None:
+    parsed = urlsplit(path)
+    scheme = parsed.scheme.lower()
+    if scheme == "":
+        return Path(path)
+    if scheme == "file":
+        return Path(unquote(parsed.path))
+    return None
+
+
+def _resolve_obstore(uri: str) -> tuple[Any, Any, str] | None:
+    parsed = urlsplit(uri)
+    scheme = parsed.scheme.lower()
+    if scheme not in _OBJECT_STORE_SCHEMES or not parsed.netloc:
+        return None
+    try:
+        import obstore
+    except ImportError:
+        return None
+    bucket_url = f"{scheme}://{parsed.netloc}"
+    with _OBSTORE_CACHE_LOCK:
+        store = _OBSTORE_CACHE.get(bucket_url)
+        if store is None:
+            store = obstore.store.from_url(bucket_url)
+            _OBSTORE_CACHE[bucket_url] = store
+    return obstore, store, parsed.path.lstrip("/")
+
+
+def _file_order(n_files: int, shuffle_files_with_seed: int | None) -> list[int]:
+    if shuffle_files_with_seed is None:
+        return list(range(n_files))
+    rng = np.random.default_rng(seed=shuffle_files_with_seed)
+    return [int(i) for i in rng.permutation(n_files)]

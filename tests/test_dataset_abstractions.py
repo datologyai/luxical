@@ -9,9 +9,9 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
+import luxical.dataset_abstractions as ds_mod
 from luxical.dataset_abstractions import (
     ManyParquetFileDataset,
-    _read_parquet_num_rows_obstore,
     iter_staged_file_tuples,
 )
 
@@ -165,17 +165,29 @@ def test_iter_staged_file_tuples_aligned_pairs_validation_and_early_exit(
         list(iter_staged_file_tuples(ds_docs, ds_bad))
 
 
-def test_obstore_suffix_footer_read_single_and_two_rpc_fallback(
-    tmp_path: Path,
+def test_obstore_suffix_footer_read_and_streaming_download(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     shard = tmp_path / "footer.parquet"
     _write_shard(shard, [1, 2, 3, 4, 5])
     store = obstore.store.from_url(f"file://{tmp_path}")
-    assert _read_parquet_num_rows_obstore(obstore, store, "footer.parquet") == 5
-    # Force the 2-RPC fallback path when the initial suffix prefetch is smaller than the footer.
-    assert (
-        _read_parquet_num_rows_obstore(
-            obstore, store, "footer.parquet", footer_prefetch_bytes=16
-        )
-        == 5
+    monkeypatch.setattr(
+        ds_mod,
+        "_resolve_obstore",
+        lambda _uri: (obstore, store, "footer.parquet"),
     )
+
+    # Single-RPC footer read + obstore streaming download end to end.
+    ds = ManyParquetFileDataset(["s3://fake-bucket/footer.parquet"])
+    assert ds.row_counts == [5]
+    vals = [
+        v
+        for b in ds.stream_record_batches(max_batch_size=2)
+        for v in b.column("x").to_pylist()
+    ]
+    assert vals == [1, 2, 3, 4, 5]
+
+    # Force the 2-RPC fallback when the initial suffix prefetch is smaller than the footer.
+    monkeypatch.setattr(ds_mod, "DEFAULT_FOOTER_PREFETCH_BYTES", 16)
+    ds_small_prefetch = ManyParquetFileDataset(["s3://fake-bucket/footer.parquet"])
+    assert ds_small_prefetch.row_counts == [5]
