@@ -39,8 +39,7 @@ class EmbeddingTierSpec:
     num_shards: int = 1
 
     def __post_init__(self) -> None:
-        if self.vocab_size < 1 or self.embedding_dim < 1 or self.num_shards < 1:
-            raise ValueError("EmbeddingTierSpec dimensions must all be >= 1.")
+        assert self.vocab_size >= 1 and self.embedding_dim >= 1 and self.num_shards >= 1
 
     @property
     def output_dim(self) -> int:
@@ -51,8 +50,7 @@ def tier_index_ranges(
     embedding_tiers: Sequence[EmbeddingTierSpec],
 ) -> tuple[tuple[int, int], ...]:
     """Return half-open global CSR column intervals ``(low_t, high_t)`` per tier."""
-    if not embedding_tiers:
-        raise ValueError("embedding_tiers must contain at least one tier.")
+    assert embedding_tiers
     cursor = sum(tier.vocab_size for tier in embedding_tiers)
     ranges: list[tuple[int, int]] = []
     for tier in embedding_tiers:
@@ -135,8 +133,7 @@ class ShardedCsrBatch:
     tiers: tuple[TierCsrBatch, ...]
 
     def __post_init__(self) -> None:
-        if not self.tiers:
-            raise ValueError("ShardedCsrBatch requires at least one TierCsrBatch.")
+        assert self.tiers
 
     @property
     def device(self) -> torch.device:
@@ -232,8 +229,7 @@ def shard_csr(
 
     batch_size, vocab_size = tfidf_tensor.shape
     if isinstance(embedding_tiers, int):
-        if embedding_tiers < 1:
-            raise ValueError("num_shards must be at least 1.")
+        assert embedding_tiers >= 1
         is_uniform_shorthand = True
         tiers: tuple[EmbeddingTierSpec, ...] = (
             EmbeddingTierSpec(
@@ -243,10 +239,8 @@ def shard_csr(
             ),
         )
     else:
-        if not embedding_tiers:
-            raise ValueError("embedding_tiers must contain at least one tier.")
-        if sum(t.vocab_size for t in embedding_tiers) != vocab_size:
-            raise ValueError("CSR vocabulary dimension does not match embedding_tiers.")
+        assert embedding_tiers
+        assert sum(t.vocab_size for t in embedding_tiers) == vocab_size
         is_uniform_shorthand = False
         tiers = tuple(embedding_tiers)
 
@@ -323,10 +317,7 @@ class SparseTieredEmbeddingBag(nn.Module):
         *,
         weight_dtype: torch.dtype | None = None,
     ) -> None:
-        if weight_dtype == torch.uint8:
-            raise ValueError(
-                "Use QuantizedSparseTieredEmbeddingBag for uint8 embedding bags."
-            )
+        assert weight_dtype != torch.uint8
         super().__init__()
         specs, col_slices, num_embeddings, output_dim = _validate_tier_layers(
             tier_layers, embedding_tiers
@@ -435,11 +426,8 @@ class QuantizedSparseTieredEmbeddingBag(nn.Module):
         tier_scales: Sequence[torch.Tensor],
         tier_biases: Sequence[torch.Tensor],
     ) -> None:
-        if len(tier_scales) != len(embedding_tiers) or len(tier_biases) != len(
-            embedding_tiers
-        ):
-            msg = "tier_scales and tier_biases must match embedding_tiers in length."
-            raise ValueError(msg)
+        assert len(tier_scales) == len(embedding_tiers)
+        assert len(tier_biases) == len(embedding_tiers)
         super().__init__()
         specs, col_slices, num_embeddings, output_dim = _validate_tier_layers(
             tier_layers, embedding_tiers
@@ -454,9 +442,7 @@ class QuantizedSparseTieredEmbeddingBag(nn.Module):
         for t, (layer, spec) in enumerate(
             zip(tier_layers, self.tier_specs, strict=True)
         ):
-            if layer.dtype != torch.uint8:
-                msg = f"Quantized tier {t} weight must have dtype uint8, got {layer.dtype}."
-                raise ValueError(msg)
+            assert layer.dtype == torch.uint8
             qweight = layer.T.contiguous().clone()
             scales = (
                 tier_scales[t]
@@ -472,13 +458,7 @@ class QuantizedSparseTieredEmbeddingBag(nn.Module):
                 .contiguous()
                 .clone()
             )
-            expected_shape = (spec.vocab_size,)
-            if scales.shape != expected_shape or biases.shape != expected_shape:
-                msg = (
-                    f"Tier {t} scale/bias shape must be {expected_shape}, "
-                    f"got {tuple(scales.shape)} and {tuple(biases.shape)}."
-                )
-                raise ValueError(msg)
+            assert scales.shape == biases.shape == (spec.vocab_size,)
             tier_modules.append(_QuantizedTier(qweight, scales, biases))
         self._tiers = nn.ModuleList(tier_modules)
         self.training = False
@@ -490,7 +470,6 @@ class QuantizedSparseTieredEmbeddingBag(nn.Module):
         embedding_tiers: Sequence[EmbeddingTierSpec],
     ) -> QuantizedSparseTieredEmbeddingBag:
         """Quantize floating-point ``(embedding_dim, vocab_size)`` tier layers to asymmetric ``uint8``."""
-        _validate_tier_layers(tier_layers, embedding_tiers)
         quantized = [quantize_rows_asymmetric_u8(layer.T) for layer in tier_layers]
         return cls(
             tier_layers=[q.T for q, _, _ in quantized],
@@ -622,21 +601,14 @@ class SparseToDenseNetwork(nn.Module):
         super().__init__()
         if not dense_layers:
             raise ValueError("SparseToDenseNetwork requires at least one dense layer.")
-        if _legacy_embedding_relu and (
-            len(embedding_tiers) != 1 or embedding_tiers[0].num_shards != 1
-        ):
-            raise ValueError(
-                "_legacy_embedding_relu is only valid for unsharded single-tier legacy models."
-            )
+        assert not (
+            _legacy_embedding_relu
+            and (len(embedding_tiers) != 1 or embedding_tiers[0].num_shards != 1)
+        )
 
         torch_tier_layers = _as_2d_torch_layers(tier_layers)
-        if (tier_scales is None) != (tier_biases is None):
-            msg = "tier_scales and tier_biases must either both be provided or both be None."
-            raise ValueError(msg)
-        has_prequantized = tier_scales is not None and tier_biases is not None
-        if has_prequantized and embedding_bag_dtype not in (None, torch.uint8):
-            msg = f"Cannot pass pre-quantized tier_scales/tier_biases with embedding_bag_dtype={embedding_bag_dtype}."
-            raise ValueError(msg)
+        assert (tier_scales is None) == (tier_biases is None)
+        assert tier_scales is None or embedding_bag_dtype in (None, torch.uint8)
         self.embedding_bag: TieredEmbeddingBag
         if tier_scales is not None and tier_biases is not None:
             self.embedding_bag = QuantizedSparseTieredEmbeddingBag(
@@ -762,8 +734,7 @@ def _as_contiguous_row_indices(
         arr = np.ascontiguousarray(row_indices.detach().cpu().numpy(), dtype=np.int64)
     else:
         arr = np.ascontiguousarray(row_indices, dtype=np.int64)
-    if arr.ndim != 1:
-        raise ValueError(f"row_indices must be 1D, got shape {arr.shape}.")
+    assert arr.ndim == 1
     return arr
 
 
@@ -776,8 +747,7 @@ def _as_2d_torch_layers(
         else torch.tensor(layer, dtype=torch.float32)
         for layer in layers
     ]
-    if any(layer.ndim != 2 for layer in out):
-        raise ValueError("Each layer must be a 2D matrix.")
+    assert all(layer.ndim == 2 for layer in out)
     return out
 
 
@@ -785,15 +755,10 @@ def _validate_tier_layers(
     tier_layers: Sequence[torch.Tensor],
     embedding_tiers: Sequence[EmbeddingTierSpec],
 ) -> tuple[tuple[EmbeddingTierSpec, ...], tuple[tuple[int, int], ...], int, int]:
-    if not embedding_tiers or len(tier_layers) != len(embedding_tiers):
-        msg = "tier_layers and embedding_tiers must be non-empty and match in length."
-        raise ValueError(msg)
+    assert embedding_tiers and len(tier_layers) == len(embedding_tiers)
     specs = tuple(embedding_tiers)
-    for t, (layer, spec) in enumerate(zip(tier_layers, specs, strict=True)):
-        expected = (spec.embedding_dim, spec.vocab_size)
-        if layer.ndim != 2 or tuple(layer.shape) != expected:
-            msg = f"Tier {t} layer shape {tuple(layer.shape)} != {expected}."
-            raise ValueError(msg)
+    for layer, spec in zip(tier_layers, specs, strict=True):
+        assert layer.shape == (spec.embedding_dim, spec.vocab_size)
     col_slices: list[tuple[int, int]] = []
     cursor = 0
     for spec in specs:
@@ -807,19 +772,9 @@ def _validate_tier_batch(
     tier_batch: TierCsrBatch,
     spec: EmbeddingTierSpec,
 ) -> None:
-    if tier_batch.vocab_size != spec.vocab_size:
-        msg = (
-            f"Expected tier vocab_size {spec.vocab_size}, got {tier_batch.vocab_size}."
-        )
-        raise ValueError(msg)
-    if tier_batch.num_shards != spec.num_shards:
-        msg = (
-            f"Expected {spec.num_shards} embedding shards, got {tier_batch.num_shards}."
-        )
-        raise ValueError(msg)
-    if tier_batch.device != device:
-        msg = "Sharded input batch and network weights must be on the same device."
-        raise ValueError(msg)
+    assert tier_batch.vocab_size == spec.vocab_size
+    assert tier_batch.num_shards == spec.num_shards
+    assert tier_batch.device == device
 
 
 def _forward_tiered_bag(
@@ -832,12 +787,8 @@ def _forward_tiered_bag(
     device: torch.device,
     forward_tier: Callable[[int, int, TierCsrBatch, EmbeddingTierSpec], torch.Tensor],
 ) -> torch.Tensor:
-    if batch.vocab_size != num_embeddings:
-        msg = f"Expected input dimension {num_embeddings}, got {batch.vocab_size}."
-        raise ValueError(msg)
-    if len(batch.tiers) != len(tier_specs):
-        msg = f"Expected {len(tier_specs)} tier batches, got {len(batch.tiers)}."
-        raise ValueError(msg)
+    assert batch.vocab_size == num_embeddings
+    assert len(batch.tiers) == len(tier_specs)
     if len(tier_specs) == 1:
         return forward_tier(0, batch.batch_size, batch.tiers[0], tier_specs[0])
     out = torch.empty((batch.batch_size, output_dim), dtype=out_dtype, device=device)

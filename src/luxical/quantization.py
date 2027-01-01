@@ -35,10 +35,7 @@ def quantize_rows_asymmetric_u8(
 
     Each row ``i`` satisfies ``W[i] ≈ qweight[i].float() * scales[i] + biases[i]``.
     """
-    if weight_v_by_d.ndim != 2:
-        raise ValueError(
-            f"Expected 2D weight tensor, got shape {tuple(weight_v_by_d.shape)}."
-        )
+    assert weight_v_by_d.ndim == 2
     w = weight_v_by_d.detach().to(dtype=torch.float32)
     row_min = w.amin(dim=1)
     row_max = w.amax(dim=1)
