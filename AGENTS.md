@@ -39,6 +39,17 @@ Avoid adding `#!/usr/bin/env python3` to the top of Python files.
 - Organize code in a logical hierarchy
 - Use consistent file and folder naming conventions
 
+### Linear Code Blocks Over Single-Callsite Helpers
+- Avoid extracting single-callsite private helpers just to name a block of code
+- Prefer linear control flow separated by blank lines and concise (possibly multiline) comments at the top of each logical chunk so the file is easy to skim without jumping around
+- Keep private helpers only when shared across multiple callsites, and situate them at the bottom of the file
+
+### Judicious Validation Over Defensive Boilerplate
+- Trust callers on typed and internal invariants and keep code terse
+- Use concise one-line `assert`s for shape, dtype, and config invariants where they are worth their weight, and avoid re-checking the same invariant across internal call boundaries
+- Reserve explicit `raise ValueError`/`RuntimeError`/`NotImplementedError` for real boundaries where failing silently or crashing opaquely in C++/Rust/Triton would be objectively worse (e.g., checkpoint deserialization, device or optional-dependency boundaries, autograd/inference-only traps, stale-cache guards, and explicit public API error contracts)
+- When a raised exception message is long, assign `msg = "..."` before `raise Error(msg)` to avoid awkward multi-line indentation
+
 ### Code Quality Maintenance
 - Refactor continuously
 - Fix technical debt early

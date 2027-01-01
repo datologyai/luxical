@@ -62,16 +62,10 @@ class LexicalFeatureExtractor:
     idf_values: NDArray[np.float32]
 
     def __post_init__(self) -> None:
-        if self.ngram_keys.ndim != 1 or self.ngram_values.ndim != 1:
-            raise ValueError("ngram_keys and ngram_values must be 1D arrays.")
-        if self.ngram_keys.shape != self.ngram_values.shape:
-            raise ValueError("ngram_keys and ngram_values must have matching shapes.")
-        if self.vocabulary_ngrams.ndim != 2:
-            raise ValueError("vocabulary_ngrams must be a 2D array.")
-        if self.idf_values.shape != (self.vocabulary_ngrams.shape[0],):
-            raise ValueError(
-                "idf_values length must match vocabulary_ngrams row count."
-            )
+        assert self.ngram_keys.ndim == 1 and self.ngram_values.ndim == 1
+        assert self.ngram_keys.shape == self.ngram_values.shape
+        assert self.vocabulary_ngrams.ndim == 2
+        assert self.idf_values.shape == (self.vocabulary_ngrams.shape[0],)
 
     @classmethod
     def from_vocabulary_ngrams(
