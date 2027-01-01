@@ -335,12 +335,20 @@ class SparseTieredEmbeddingBag(nn.Module):
         self._col_slices: tuple[tuple[int, int], ...] = col_slices
         self._num_embeddings = num_embeddings
         self._output_dim = output_dim
-        self.tier_weights = nn.ParameterList(
-            [
-                nn.Parameter(_prepare_float_tier_weight(layer, weight_dtype))
-                for layer in tier_layers
-            ]
-        )
+        # Copy each tier into owned contiguous (vocab_size, embedding_dim) storage.
+        tier_weights: list[nn.Parameter] = []
+        for layer in tier_layers:
+            transposed = layer.T
+            dtype = weight_dtype if weight_dtype is not None else transposed.dtype
+            if transposed.dtype != dtype:
+                prepared = transposed.to(dtype=dtype).contiguous()
+            elif not transposed.is_contiguous():
+                prepared = transposed.contiguous()
+            else:
+                # 1xN or Nx1 views share underlying (possibly mmap'd) storage.
+                prepared = transposed.clone()
+            tier_weights.append(nn.Parameter(prepared))
+        self.tier_weights = nn.ParameterList(tier_weights)
 
     @property
     def num_embeddings(self) -> int:
@@ -440,13 +448,38 @@ class QuantizedSparseTieredEmbeddingBag(nn.Module):
         self._col_slices: tuple[tuple[int, int], ...] = col_slices
         self._num_embeddings = num_embeddings
         self._output_dim = output_dim
+        # Quantize float tiers on the fly, or validate and clone pre-quantized uint8 buffers.
         tier_modules: list[_QuantizedTier] = []
         for t, (layer, spec) in enumerate(
             zip(tier_layers, self.tier_specs, strict=True)
         ):
-            sc = tier_scales[t] if tier_scales is not None else None
-            bi = tier_biases[t] if tier_biases is not None else None
-            qweight, scales, biases = _prepare_quantized_tier(layer, spec, sc, bi, t)
+            transposed = layer.T
+            if tier_scales is None or tier_biases is None:
+                qweight, scales, biases = quantize_rows_asymmetric_u8(transposed)
+            else:
+                if layer.dtype != torch.uint8:
+                    msg = f"Pre-quantized tier {t} weight must have dtype uint8, got {layer.dtype}."
+                    raise ValueError(msg)
+                qweight = transposed.contiguous().clone()
+                scales = (
+                    tier_scales[t]
+                    .detach()
+                    .to(device=qweight.device, dtype=torch.float32)
+                )
+                biases = (
+                    tier_biases[t]
+                    .detach()
+                    .to(device=qweight.device, dtype=torch.float32)
+                )
+                scales = scales.contiguous().clone()
+                biases = biases.contiguous().clone()
+                expected_shape = (spec.vocab_size,)
+                if scales.shape != expected_shape or biases.shape != expected_shape:
+                    msg = (
+                        f"Tier {t} scale/bias shape must be {expected_shape}, "
+                        f"got {tuple(scales.shape)} and {tuple(biases.shape)}."
+                    )
+                    raise ValueError(msg)
             tier_modules.append(_QuantizedTier(qweight, scales, biases))
         self._tiers = nn.ModuleList(tier_modules)
         self.training = False
@@ -726,71 +759,19 @@ def _as_2d_torch_layers(
     return out
 
 
-def _prepare_float_tier_weight(
-    layer: torch.Tensor, target_dtype: torch.dtype | None
-) -> torch.Tensor:
-    transposed = layer.T
-    dtype = target_dtype if target_dtype is not None else transposed.dtype
-    if transposed.dtype != dtype:
-        return transposed.to(dtype=dtype).contiguous()
-    if not transposed.is_contiguous():
-        return transposed.contiguous()
-    # 1xN or Nx1 views share underlying (possibly mmap'd) storage.
-    return transposed.clone()
-
-
-def _prepare_quantized_tier(
-    layer: torch.Tensor,
-    spec: EmbeddingTierSpec,
-    scale: torch.Tensor | None,
-    bias: torch.Tensor | None,
-    tier_index: int,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    transposed = layer.T
-    if scale is None or bias is None:
-        return quantize_rows_asymmetric_u8(transposed)
-    if layer.dtype != torch.uint8:
-        raise ValueError(
-            f"Pre-quantized tier {tier_index} weight must have dtype uint8, got {layer.dtype}."
-        )
-    qweight = transposed.contiguous().clone()
-    scales = (
-        scale.detach()
-        .to(device=qweight.device, dtype=torch.float32)
-        .contiguous()
-        .clone()
-    )
-    biases = (
-        bias.detach()
-        .to(device=qweight.device, dtype=torch.float32)
-        .contiguous()
-        .clone()
-    )
-    if scales.shape != (spec.vocab_size,) or biases.shape != (spec.vocab_size,):
-        raise ValueError(
-            f"Tier {tier_index} scale/bias shape must be {(spec.vocab_size,)}, "
-            f"got {tuple(scales.shape)} and {tuple(biases.shape)}."
-        )
-    return qweight, scales, biases
-
-
 def _validate_tier_layers(
     tier_layers: Sequence[torch.Tensor],
     embedding_tiers: Sequence[EmbeddingTierSpec],
 ) -> tuple[tuple[EmbeddingTierSpec, ...], tuple[tuple[int, int], ...], int, int]:
     if not embedding_tiers or len(tier_layers) != len(embedding_tiers):
-        raise ValueError(
-            "tier_layers and embedding_tiers must be non-empty and match in length."
-        )
+        msg = "tier_layers and embedding_tiers must be non-empty and match in length."
+        raise ValueError(msg)
     specs = tuple(embedding_tiers)
     for t, (layer, spec) in enumerate(zip(tier_layers, specs, strict=True)):
-        if layer.ndim != 2 or tuple(layer.shape) != (
-            spec.embedding_dim,
-            spec.vocab_size,
-        ):
-            raise ValueError(
-                f"Tier {t} layer shape {tuple(layer.shape)} != {(spec.embedding_dim, spec.vocab_size)}."
-            )
+        expected = (spec.embedding_dim, spec.vocab_size)
+        if layer.ndim != 2 or tuple(layer.shape) != expected:
+            msg = f"Tier {t} layer shape {tuple(layer.shape)} != {expected}."
+            raise ValueError(msg)
     col_slices: list[tuple[int, int]] = []
     cursor = 0
     for spec in specs:
@@ -805,17 +786,18 @@ def _validate_tier_batch(
     spec: EmbeddingTierSpec,
 ) -> None:
     if tier_batch.vocab_size != spec.vocab_size:
-        raise ValueError(
+        msg = (
             f"Expected tier vocab_size {spec.vocab_size}, got {tier_batch.vocab_size}."
         )
+        raise ValueError(msg)
     if tier_batch.num_shards != spec.num_shards:
-        raise ValueError(
+        msg = (
             f"Expected {spec.num_shards} embedding shards, got {tier_batch.num_shards}."
         )
+        raise ValueError(msg)
     if tier_batch.device != device:
-        raise ValueError(
-            "Sharded input batch and network weights must be on the same device."
-        )
+        msg = "Sharded input batch and network weights must be on the same device."
+        raise ValueError(msg)
 
 
 def _forward_tiered_bag(
@@ -829,13 +811,11 @@ def _forward_tiered_bag(
     forward_tier: Callable[[int, int, TierCsrBatch, EmbeddingTierSpec], torch.Tensor],
 ) -> torch.Tensor:
     if batch.vocab_size != num_embeddings:
-        raise ValueError(
-            f"Expected input dimension {num_embeddings}, got {batch.vocab_size}."
-        )
+        msg = f"Expected input dimension {num_embeddings}, got {batch.vocab_size}."
+        raise ValueError(msg)
     if len(batch.tiers) != len(tier_specs):
-        raise ValueError(
-            f"Expected {len(tier_specs)} tier batches, got {len(batch.tiers)}."
-        )
+        msg = f"Expected {len(tier_specs)} tier batches, got {len(batch.tiers)}."
+        raise ValueError(msg)
     if len(tier_specs) == 1:
         return forward_tier(0, batch.batch_size, batch.tiers[0], tier_specs[0])
     out = torch.empty((batch.batch_size, output_dim), dtype=out_dtype, device=device)
