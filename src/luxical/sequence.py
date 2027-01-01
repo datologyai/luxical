@@ -70,18 +70,11 @@ class SequenceEncoderConfig:
     output_scale_init: float = 1.0
 
     def __post_init__(self) -> None:
-        if self.token_dim < 1:
-            raise ValueError(f"token_dim must be >= 1, got {self.token_dim}")
-        if self.state_dim < 1:
-            raise ValueError(f"state_dim must be >= 1, got {self.state_dim}")
-        if self.max_ngram_order < 1:
-            raise ValueError(
-                f"max_ngram_order must be >= 1, got {self.max_ngram_order}"
-            )
-        if self.max_tokens is not None and self.max_tokens < 1:
-            raise ValueError(f"max_tokens must be >= 1 or None, got {self.max_tokens}")
-        if self.max_vocab_size < 0:
-            raise ValueError(f"max_vocab_size must be >= 0, got {self.max_vocab_size}")
+        assert self.token_dim >= 1
+        assert self.state_dim >= 1
+        assert self.max_ngram_order >= 1
+        assert self.max_tokens is None or self.max_tokens >= 1
+        assert self.max_vocab_size >= 0
 
 
 @dataclass(frozen=True)
@@ -103,8 +96,7 @@ def make_multitimescale_gate_bias(
     max_half_life: float = DEFAULT_MAX_HALF_LIFE,
 ) -> torch.Tensor:
     """Initialize signed gate biases for log-spaced half-lives in `[min_half_life, max_half_life]`."""
-    if dim < 1:
-        raise ValueError(f"dim must be >= 1, got {dim}")
+    assert dim >= 1
     half_lives = torch.exp(
         torch.linspace(
             math.log(min_half_life),
@@ -177,14 +169,11 @@ class TiedNgramEmbedder(nn.Module):
         init_seed: int = 0,
     ) -> None:
         super().__init__()
-        if max_ngram_order < 1:
-            raise ValueError(f"max_ngram_order must be >= 1, got {max_ngram_order}")
-        if vocab_size < 1:
-            raise ValueError(f"vocab_size must be >= 1, got {vocab_size}")
+        assert max_ngram_order >= 1
+        assert vocab_size >= 1
 
         vocab_u32 = np.asarray(vocabulary_ngrams, dtype=np.uint32)
-        if vocab_u32.ndim != 2:
-            raise ValueError(f"vocabulary_ngrams must be 2D, got {vocab_u32.shape}")
+        assert vocab_u32.ndim == 2
         total_vocab, width = vocab_u32.shape
         eff_max_order = min(max_ngram_order, width)
 
