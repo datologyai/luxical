@@ -1722,7 +1722,7 @@ dependencies = [
 ]
 
 [package.optional-dependencies]
-data = [
+obstore = [
     { name = "obstore" },
 ]
 sklearn = [
@@ -1755,7 +1755,7 @@ misc = [
 requires-dist = [
     { name = "fsspec", specifier = ">=2024.9.0" },
     { name = "huggingface-hub", specifier = ">=0.34.0" },
-    { name = "obstore", marker = "extra == 'data'", specifier = ">=0.12.1" },
+    { name = "obstore", marker = "extra == 'obstore'", specifier = ">=0.12.1" },
     { name = "pyarrow", specifier = ">=20.0.0" },
     { name = "s3fs", specifier = ">=2024.9.0" },
     { name = "safetensors", specifier = ">=0.5.3" },
@@ -1765,7 +1765,7 @@ requires-dist = [
     { name = "tqdm", specifier = ">=4.65.0" },
     { name = "uniplot", specifier = ">=0.21.2" },
 ]
-provides-extras = ["data", "sklearn"]
+provides-extras = ["obstore", "sklearn"]
 
 [package.metadata.requires-dev]
 dev = [
