@@ -540,11 +540,8 @@ class SequenceEncoder(nn.Module):
             self.proj_bwd.bias[: self.state_dim].copy_(gate_bias)
             nn.init.zeros_(self.proj_bwd.bias[self.state_dim :])
 
+        self.max_ngram_order: int = self.tied_embedder.max_ngram_order
         self.lookup_table: SequenceLookupTable | None = None
-
-    @property
-    def max_ngram_order(self) -> int:
-        return self.tied_embedder.max_ngram_order
 
     def _with_lookup_table(
         self, lookup_table: SequenceLookupTable | None
@@ -558,6 +555,7 @@ class SequenceEncoder(nn.Module):
         clone.state_dim = self.state_dim
         clone.output_dim = self.output_dim
         clone.max_tokens = self.max_tokens
+        clone.max_ngram_order = self.max_ngram_order
         clone.tied_embedder = self.tied_embedder
         clone.proj_fwd = self.proj_fwd
         clone.proj_bwd = self.proj_bwd

@@ -88,7 +88,6 @@ def _build_hybrid_model(
 def test_pure_bow_model_has_none_sequence_encoder() -> None:
     bow_model = create_test_model()
     assert bow_model.sequence_encoder is None
-    assert not bow_model.has_sequence_encoder
     assert bow_model.with_sequence_lookup_table().sequence_encoder is None
     assert bow_model.without_sequence_lookup_table().sequence_encoder is None
 
@@ -222,7 +221,6 @@ def test_v5_checkpoint_roundtrip_float_and_u8_without_lookup_table_on_disk(
     assert not any("qtable" in k for k in state_fp32)
 
     loaded_fp32 = load_model(fp32_dir)
-    assert loaded_fp32.has_sequence_encoder
     assert loaded_fp32.sequence_encoder is not None
     assert loaded_fp32.sequence_encoder.lookup_table is not None
     np.testing.assert_allclose(loaded_fp32.batch_embed_texts(texts), ref, atol=1e-5)
@@ -243,7 +241,6 @@ def test_v5_checkpoint_roundtrip_float_and_u8_without_lookup_table_on_disk(
     assert not any("qtable" in k for k in state_q)
 
     loaded_q = load_model(q_dir)
-    assert loaded_q.has_sequence_encoder
     assert loaded_q.dense_projector.embedding_bag.is_quantized
     assert loaded_q.sequence_encoder is not None
     assert loaded_q.sequence_encoder.lookup_table is not None

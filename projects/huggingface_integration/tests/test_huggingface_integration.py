@@ -213,5 +213,4 @@ def test_huggingface_wrapper_supports_sequence_encoder_hybrid_v5_checkpoint(
         actual, model.batch_embed_texts(texts), rtol=1e-5, atol=1e-6
     )
     reloaded = load_from_huggingface(export_dir)
-    assert reloaded.has_sequence_encoder
     assert reloaded.sequence_encoder is not None
