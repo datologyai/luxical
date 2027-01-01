@@ -150,7 +150,11 @@ fn count_map_to_tfidf_entries(counts: &DocCountMap, idf_values: &[f32]) -> Vec<(
     entries
 }
 
-/// Fused `texts -> ShardedCsrBuffers` across `T >= 1` tiers.
+pub type FlatTokens = (Vec<u32>, Vec<i64>);
+
+/// Fused `texts -> ShardedCsrBuffers` across `T >= 1` tiers, optionally returning
+/// the flattened `(flat_tokens, doc_offsets)` produced during tokenization.
+#[allow(clippy::too_many_arguments)]
 pub fn texts_to_sharded_csr_full(
     batch: &TextBatch,
     tokenizer: &ArrowTokenizer,
@@ -159,13 +163,15 @@ pub fn texts_to_sharded_csr_full(
     max_ngram_length: usize,
     layout: &TierLayout,
     add_special_tokens: bool,
-) -> Result<ShardedCsrBuffers, String> {
+    return_tokens: bool,
+) -> Result<(ShardedCsrBuffers, Option<FlatTokens>), String> {
     let n = batch.len();
-    let rows: Result<Vec<Vec<(u32, f32)>>, String> = (0..n)
+    type DocEntriesAndTokens = (Vec<(u32, f32)>, Vec<u32>);
+    let pairs: Result<Vec<DocEntriesAndTokens>, String> = (0..n)
         .into_par_iter()
         .map_init(WorkerScratch::new, |scratch, i| {
             let Some(text) = batch.get(i) else {
-                return Ok(Vec::new());
+                return Ok((Vec::new(), Vec::new()));
             };
             tokenizer.encode_into_ids(
                 text,
@@ -177,12 +183,34 @@ pub fn texts_to_sharded_csr_full(
             vocab.scan_tokens(&scratch.token_ids, max_ngram_length, |idx| {
                 scratch.counts.increment(idx)
             });
-            Ok(count_map_to_tfidf_entries(&scratch.counts, idf_values))
+            let entries = count_map_to_tfidf_entries(&scratch.counts, idf_values);
+            // Vec::new() does not allocate when return_tokens is false.
+            let toks = if return_tokens {
+                scratch.token_ids.clone()
+            } else {
+                Vec::new()
+            };
+            Ok((entries, toks))
         })
         .collect();
 
-    let rows = rows?;
-    pack_sharded_csr(rows.as_slice(), layout)
+    let pairs = pairs?;
+    if !return_tokens {
+        let rows: Vec<Vec<(u32, f32)>> = pairs.into_iter().map(|(entries, _)| entries).collect();
+        return Ok((pack_sharded_csr(rows.as_slice(), layout)?, None));
+    }
+    let mut rows = Vec::with_capacity(n);
+    let total_tokens: usize = pairs.iter().map(|(_, toks)| toks.len()).sum();
+    let mut flat_tokens = Vec::with_capacity(total_tokens);
+    let mut doc_offsets = Vec::with_capacity(n + 1);
+    doc_offsets.push(0i64);
+    for (entries, toks) in pairs {
+        rows.push(entries);
+        flat_tokens.extend_from_slice(&toks);
+        doc_offsets.push(flat_tokens.len() as i64);
+    }
+    let csr = pack_sharded_csr(rows.as_slice(), layout)?;
+    Ok((csr, Some((flat_tokens, doc_offsets))))
 }
 
 /// Fused pre-tokenized `(flat_tokens, doc_offsets) -> ShardedCsrBuffers`.

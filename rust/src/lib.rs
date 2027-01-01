@@ -1,5 +1,6 @@
 mod kernels;
 mod quantized;
+mod sequence;
 mod simd;
 mod summaries;
 mod tiers;
@@ -35,6 +36,16 @@ type ShardedCsrPy<'py> = (
     Bound<'py, PyArray1<i64>>,
     Vec<usize>,
     Vec<usize>,
+);
+
+type ShardedCsrWithTokensPy<'py> = (
+    Bound<'py, PyArray1<i64>>,
+    Bound<'py, PyArray1<f32>>,
+    Bound<'py, PyArray1<i64>>,
+    Vec<usize>,
+    Vec<usize>,
+    Option<Bound<'py, PyArray1<u32>>>,
+    Option<Bound<'py, PyArray1<i64>>>,
 );
 
 /// Convert `ShardedCsrBuffers` into a Python tuple:
@@ -178,8 +189,9 @@ impl NativeFeaturizer {
         ))
     }
 
-    /// Fused `texts -> ShardedCsrBuffers` across `T >= 1` tiers.
-    #[pyo3(signature = (tokenizer, texts, tier_specs, add_special_tokens = false))]
+    /// Fused `texts -> ShardedCsrBuffers` across `T >= 1` tiers, optionally returning
+    /// the flattened `(flat_tokens, doc_offsets)` from tokenization.
+    #[pyo3(signature = (tokenizer, texts, tier_specs, add_special_tokens = false, return_tokens = false))]
     pub fn texts_to_sharded_csr<'py>(
         &self,
         py: Python<'py>,
@@ -187,10 +199,11 @@ impl NativeFeaturizer {
         texts: &Bound<'_, PyAny>,
         tier_specs: Vec<(usize, usize)>,
         add_special_tokens: bool,
-    ) -> PyResult<ShardedCsrPy<'py>> {
+        return_tokens: bool,
+    ) -> PyResult<ShardedCsrWithTokensPy<'py>> {
         let layout = self.validate_layout(&tier_specs)?;
         let batch = TextBatch::from_py(texts)?;
-        let buf = py
+        let (buf, maybe_tokens) = py
             .allow_threads(|| {
                 kernels::texts_to_sharded_csr_full(
                     &batch,
@@ -200,10 +213,27 @@ impl NativeFeaturizer {
                     self.max_ngram_length,
                     &layout,
                     add_special_tokens,
+                    return_tokens,
                 )
             })
             .map_err(pyo3::exceptions::PyValueError::new_err)?;
-        Ok(sharded_buffers_to_py(py, buf))
+        let (offsets, values, indices, tier_nnz, tier_bags) = sharded_buffers_to_py(py, buf);
+        let (flat_tok_py, doc_off_py) = match maybe_tokens {
+            Some((ft, doff)) => (
+                Some(PyArray1::from_vec(py, ft)),
+                Some(PyArray1::from_vec(py, doff)),
+            ),
+            None => (None, None),
+        };
+        Ok((
+            offsets,
+            values,
+            indices,
+            tier_nnz,
+            tier_bags,
+            flat_tok_py,
+            doc_off_py,
+        ))
     }
 
     /// Fused pre-tokenized `(flat_tokens, doc_offsets) -> ShardedCsrBuffers`.
@@ -582,6 +612,114 @@ fn embedding_bag_u8_cpu<'py>(
         .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))
 }
 
+/// Streaming CPU kernel for the bidirectional sequence encoder with document-query pooling.
+#[pyfunction]
+#[pyo3(signature = (
+    featurizer,
+    flat_tokens,
+    doc_offsets,
+    unigram_vidx,
+    qtable,
+    scales,
+    biases,
+    proj_bias,
+    oov_row,
+    state_dim,
+    max_ngram_length = 0,
+    max_tokens = None,
+    num_threads = 0,
+    total_vocab = None,
+))]
+#[allow(clippy::too_many_arguments)]
+fn sequence_encoder_cpu<'py>(
+    py: Python<'py>,
+    featurizer: Option<PyRef<'_, NativeFeaturizer>>,
+    flat_tokens: PyReadonlyArray1<'_, u32>,
+    doc_offsets: PyReadonlyArray1<'_, i64>,
+    unigram_vidx: PyReadonlyArray1<'_, i32>,
+    qtable: PyReadonlyArray2<'_, u8>,
+    scales: PyReadonlyArray1<'_, f32>,
+    biases: PyReadonlyArray1<'_, f32>,
+    proj_bias: PyReadonlyArray1<'_, f32>,
+    oov_row: PyReadonlyArray1<'_, f32>,
+    state_dim: usize,
+    max_ngram_length: usize,
+    max_tokens: Option<usize>,
+    num_threads: usize,
+    total_vocab: Option<usize>,
+) -> PyResult<Bound<'py, PyArray2<f32>>> {
+    let ft_s = flat_tokens.as_slice().map_err(|_| {
+        pyo3::exceptions::PyValueError::new_err("flat_tokens must be contiguous uint32.")
+    })?;
+    let do_s = doc_offsets.as_slice().map_err(|_| {
+        pyo3::exceptions::PyValueError::new_err("doc_offsets must be contiguous int64.")
+    })?;
+    validate_offsets(do_s, ft_s.len(), "doc_offsets")
+        .map_err(pyo3::exceptions::PyValueError::new_err)?;
+    let uv_s = unigram_vidx.as_slice().map_err(|_| {
+        pyo3::exceptions::PyValueError::new_err("unigram_vidx must be contiguous int32.")
+    })?;
+    let qt_s = qtable.as_slice().map_err(|_| {
+        pyo3::exceptions::PyValueError::new_err("qtable must be a C-contiguous 2D uint8 array.")
+    })?;
+    let sc_s = scales.as_slice().map_err(|_| {
+        pyo3::exceptions::PyValueError::new_err("scales must be contiguous float32.")
+    })?;
+    let bi_s = biases.as_slice().map_err(|_| {
+        pyo3::exceptions::PyValueError::new_err("biases must be contiguous float32.")
+    })?;
+    let pb_s = proj_bias.as_slice().map_err(|_| {
+        pyo3::exceptions::PyValueError::new_err("proj_bias must be contiguous float32.")
+    })?;
+    let oov_s = oov_row.as_slice().map_err(|_| {
+        pyo3::exceptions::PyValueError::new_err("oov_row must be contiguous float32.")
+    })?;
+
+    let expected_cols = 5usize
+        .checked_mul(state_dim)
+        .and_then(|v| v.checked_add(2))
+        .ok_or_else(|| pyo3::exceptions::PyValueError::new_err("state_dim overflow."))?;
+    if qtable.shape()[1] != expected_cols {
+        return Err(pyo3::exceptions::PyValueError::new_err(format!(
+            "qtable second dimension ({}) must equal 5*state_dim + 2 ({expected_cols}).",
+            qtable.shape()[1]
+        )));
+    }
+    let num_docs = do_s.len().saturating_sub(1);
+    let (vocab_ref, max_ng, resolved_total_vocab) = match featurizer.as_ref() {
+        Some(f) => (
+            Some(&f.vocab),
+            f.max_ngram_length,
+            total_vocab.unwrap_or(f.vocab_size),
+        ),
+        None => (None, 1, total_vocab.unwrap_or(qtable.shape()[0])),
+    };
+    let out = py
+        .allow_threads(|| {
+            sequence::sequence_encoder_ragged(
+                vocab_ref,
+                max_ng,
+                resolved_total_vocab,
+                ft_s,
+                do_s,
+                uv_s,
+                qt_s,
+                sc_s,
+                bi_s,
+                pb_s,
+                oov_s,
+                state_dim,
+                max_ngram_length,
+                max_tokens,
+                num_threads,
+            )
+        })
+        .map_err(pyo3::exceptions::PyValueError::new_err)?;
+    PyArray1::from_vec(py, out)
+        .reshape([num_docs, 2 * state_dim])
+        .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))
+}
+
 #[pymodule]
 fn _native(_py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<ArrowTokenizer>()?;
@@ -593,6 +731,7 @@ fn _native(_py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(merge_ngram_summaries, m)?)?;
     m.add_function(wrap_pyfunction!(uniform_scalar_quantize_u8, m)?)?;
     m.add_function(wrap_pyfunction!(embedding_bag_u8_cpu, m)?)?;
+    m.add_function(wrap_pyfunction!(sequence_encoder_cpu, m)?)?;
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     Ok(())
 }

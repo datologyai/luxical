@@ -15,6 +15,7 @@ from .checkpoints import (
 )
 from .lexical_features import LexicalFeatureExtractor
 from .model import LuxicalEmbeddingModel
+from .sequence import SequenceEncoder, SequenceEncoderConfig, SequenceLookupTable
 from .sparse_to_dense import (
     EmbeddingTierSpec,
     QuantizedSparseTieredEmbeddingBag,
@@ -43,6 +44,9 @@ __all__ = [
     "LexicalFeatureExtractor",
     "LuxicalEmbeddingModel",
     "QuantizedSparseTieredEmbeddingBag",
+    "SequenceEncoder",
+    "SequenceEncoderConfig",
+    "SequenceLookupTable",
     "ShardedCsrBatch",
     "SparseTieredEmbeddingBag",
     "SparseToDenseNetwork",

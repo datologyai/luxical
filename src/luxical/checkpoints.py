@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -17,6 +17,7 @@ from luxical.lexical_features import LexicalFeatureExtractor
 from luxical.misc_utils import open_binary_path, open_text_path
 from luxical.model import LuxicalEmbeddingModel
 from luxical.quantization import dequantize_rows_asymmetric_u8
+from luxical.sequence import SequenceEncoder, SequenceEncoderConfig
 from luxical.sparse_to_dense import (
     EmbeddingTierSpec,
     QuantizedSparseTieredEmbeddingBag,
@@ -28,7 +29,7 @@ from luxical.tokenization import ArrowTokenizer
 # Checkpoint format versions:
 #   1: Legacy format (Luxical 1.x .npz and early safetensors: single-shard bag + post-embedding ReLU)
 #   4: Luxical 2.0 canonical safetensors (frequency-tiered modulo-sharded bags + mlp_layer_* + optional thermal)
-#   5: Luxical 3.0+ safetensors (omits redundant ngram_keys/ngram_vals; optional asymmetric uint8 embedding tiers)
+#   5: Luxical 3.0+ safetensors (omits redundant ngram_keys/ngram_vals; optional uint8 tiers + optional sequence encoder)
 CURRENT_MODEL_FORMAT_VERSION = 5
 SUPPORTED_MODEL_FORMAT_VERSIONS = (1, 4, CURRENT_MODEL_FORMAT_VERSION)
 DEFAULT_CHECKPOINT_FILENAME = "model.safetensors"
@@ -41,6 +42,8 @@ EMBEDDING_TIER_SCALE_PREFIX = "embedding_tier_scale"
 EMBEDDING_TIER_BIAS_PREFIX = "embedding_tier_bias"
 NUM_MLP_LAYERS_KEY = "num_mlp_layers"
 MLP_LAYER_PREFIX = "mlp_layer"
+SEQ_CONFIG_KEY = "seq_config"
+SEQ_TIER_PROJ_PREFIX = "seq_tier_proj"
 
 
 @dataclass(frozen=True)
@@ -118,6 +121,7 @@ def _build_legacy_v1_model(
         _legacy_embedding_relu=True,
         embedding_bag_dtype=embedding_bag_dtype,
     )
+    dense.eval()
     return LuxicalEmbeddingModel(
         tokenizer=tokenizer,
         lexical_feature_extractor=LexicalFeatureExtractor(
@@ -197,6 +201,9 @@ def model_to_tensor_state_dict(
     for index, layer in enumerate(mlp_layers):
         put(f"{MLP_LAYER_PREFIX}_{index}", _cpu_copy(layer, torch.float32))
 
+    if projector.sequence_encoder is not None:
+        _put_sequence_encoder_state(put, projector.sequence_encoder)
+
     if model.thermal_layout is not None:
         temps = torch.tensor(model.thermal_layout.temperatures, dtype=torch.float64)
         put(THERMAL_TEMPERATURES_KEY, temps)
@@ -208,6 +215,7 @@ def model_from_weight_state_dict(
     state_dict: Mapping[str, torch.Tensor],
     *,
     embedding_bag_dtype: torch.dtype | None = None,
+    build_sequence_lookup_table: bool = True,
 ) -> LuxicalEmbeddingModel:
     version = int(_cpu_tensor(state_dict, "version")[0].item())
     if version not in SUPPORTED_MODEL_FORMAT_VERSIONS:
@@ -308,6 +316,18 @@ def model_from_weight_state_dict(
         _layer_tensor(state_dict, f"{MLP_LAYER_PREFIX}_{i}")
         for i in range(num_mlp_layers)
     ]
+    sequence_encoder: SequenceEncoder | None = None
+    if f"{STATE_KEY_PREFIX}.{SEQ_CONFIG_KEY}" in state_dict:
+        if version != CURRENT_MODEL_FORMAT_VERSION:
+            raise ValueError(
+                f"Sequence encoder checkpoints require format version {CURRENT_MODEL_FORMAT_VERSION}, got {version}."
+            )
+        sequence_encoder = _load_sequence_encoder_state(
+            state_dict,
+            vocabulary_ngrams=vocabulary_ngrams,
+            idf_values=idf_values,
+            tier_specs=tier_specs,
+        )
     dense = SparseToDenseNetwork(
         embedding_tiers=tier_specs,
         tier_layers=tier_layers,
@@ -315,7 +335,13 @@ def model_from_weight_state_dict(
         embedding_bag_dtype=effective_bag_dtype,
         tier_scales=tier_scales,
         tier_biases=tier_biases,
+        sequence_encoder=sequence_encoder,
     )
+    dense.eval()
+    if build_sequence_lookup_table and sequence_encoder is not None:
+        sequence_encoder.lookup_table = sequence_encoder.compute_inference_lookup_table(
+            dense.embedding_bag
+        )
 
     thermal_layout = None
     if f"{STATE_KEY_PREFIX}.{THERMAL_TEMPERATURES_KEY}" in state_dict:
@@ -367,7 +393,20 @@ def load_model(
     path: str | Path,
     *,
     embedding_bag_dtype: torch.dtype | None = None,
+    build_sequence_lookup_table: bool = True,
 ) -> LuxicalEmbeddingModel:
+    """Load a :class:`LuxicalEmbeddingModel` in CPU eval mode from a local directory or fsspec URI.
+
+    Args:
+        path: Checkpoint directory (or legacy ``.npz`` file) path or fsspec URI.
+        embedding_bag_dtype: Optional dtype override for the Layer-0 embedding bag
+            (e.g. ``torch.float16`` to halve CPU RAM or ``torch.float32`` to dequantize a
+            ``uint8`` checkpoint).
+        build_sequence_lookup_table: For hybrid models with a :class:`SequenceEncoder`,
+            precompute the ``uint8`` CPU inference lookup table during load (default ``True``).
+            Pass ``False`` when loading for fine-tuning or GPU execution to skip building
+            the CPU table.
+    """
     loc = _normalize_uri(path)
     if is_legacy_npz_path(loc):
         return load_model_from_legacy_npz(loc, embedding_bag_dtype=embedding_bag_dtype)
@@ -380,7 +419,10 @@ def load_model(
     else:
         state_dict = load_safetensors_file(weights_uri, device="cpu")
     return model_from_weight_state_dict(
-        tokenizer, state_dict, embedding_bag_dtype=embedding_bag_dtype
+        tokenizer,
+        state_dict,
+        embedding_bag_dtype=embedding_bag_dtype,
+        build_sequence_lookup_table=build_sequence_lookup_table,
     )
 
 
@@ -477,3 +519,98 @@ def _dense_layers_as_numpy(network: SparseToDenseNetwork) -> list[NDArray[np.flo
         .numpy()
         for layer in logical_layers
     ]
+
+
+def _sequence_encoder_named_tensors(
+    encoder: SequenceEncoder,
+) -> list[tuple[str, torch.Tensor]]:
+    te = encoder.tied_embedder
+    pairs: list[tuple[str, torch.Tensor]] = []
+    for t, proj in enumerate(te.tier_projs):
+        assert isinstance(proj, torch.nn.Linear)
+        pairs.append((f"{SEQ_TIER_PROJ_PREFIX}_{t}", proj.weight))
+    pairs.extend(
+        [
+            ("seq_ngram_length_weights", te.ngram_length_weights),
+            ("seq_oov_emb", te.oov_emb),
+            ("seq_emb_norm_weight", te.emb_norm.weight),
+            ("seq_emb_norm_bias", te.emb_norm.bias),
+            ("seq_proj_fwd_weight", encoder.proj_fwd.weight),
+            ("seq_proj_fwd_bias", encoder.proj_fwd.bias),
+            ("seq_proj_bwd_weight", encoder.proj_bwd.weight),
+            ("seq_proj_bwd_bias", encoder.proj_bwd.bias),
+            ("seq_write_gate_fwd_weight", encoder.write_gate_fwd.weight),
+            ("seq_write_gate_fwd_bias", encoder.write_gate_fwd.bias),
+            ("seq_write_gate_bwd_weight", encoder.write_gate_bwd.weight),
+            ("seq_write_gate_bwd_bias", encoder.write_gate_bwd.bias),
+            ("seq_q_doc_proj_weight", encoder.q_doc_proj.weight),
+            ("seq_norm_weight", encoder.seq_norm.weight),
+            ("seq_norm_bias", encoder.seq_norm.bias),
+            ("seq_scale", encoder.seq_scale),
+        ]
+    )
+    return pairs
+
+
+def _put_sequence_encoder_state(
+    put: Callable[[str, torch.Tensor], None],
+    sequence_encoder: SequenceEncoder,
+) -> None:
+    te = sequence_encoder.tied_embedder
+    cfg = sequence_encoder.config
+    put(
+        SEQ_CONFIG_KEY,
+        torch.tensor(
+            [
+                cfg.token_dim,
+                cfg.state_dim,
+                te.max_ngram_length,
+                0 if cfg.max_tokens is None else cfg.max_tokens,
+                cfg.max_vocab_size,
+                sequence_encoder.vocab_size,
+            ],
+            dtype=torch.int64,
+        ),
+    )
+    for key, tensor in _sequence_encoder_named_tensors(sequence_encoder):
+        put(key, _cpu_copy(tensor, torch.float32))
+
+
+def _load_sequence_encoder_state(
+    state_dict: Mapping[str, torch.Tensor],
+    *,
+    vocabulary_ngrams: NDArray[np.uint32],
+    idf_values: NDArray[np.float32],
+    tier_specs: Sequence[EmbeddingTierSpec],
+) -> SequenceEncoder:
+    cfg_tensor = _cpu_tensor(state_dict, SEQ_CONFIG_KEY)
+    if cfg_tensor.ndim != 1 or cfg_tensor.numel() != 6:
+        raise ValueError(
+            f"Checkpoint {SEQ_CONFIG_KEY} must be a 1D tensor of length 6, got {tuple(cfg_tensor.shape)}."
+        )
+    (
+        token_dim,
+        state_dim,
+        max_ngram_length,
+        max_tokens_raw,
+        max_vocab_size,
+        vocab_size_uni,
+    ) = (int(x) for x in cfg_tensor.tolist())
+    encoder_config = SequenceEncoderConfig(
+        token_dim=token_dim,
+        state_dim=state_dim,
+        max_ngram_length=max_ngram_length,
+        max_tokens=None if max_tokens_raw == 0 else max_tokens_raw,
+        max_vocab_size=max_vocab_size,
+    )
+    encoder = SequenceEncoder(
+        config=encoder_config,
+        vocab_size=vocab_size_uni,
+        vocabulary_ngrams=vocabulary_ngrams,
+        idf_values=idf_values,
+        tier_specs=tier_specs,
+    )
+    with torch.no_grad():
+        for key, tensor in _sequence_encoder_named_tensors(encoder):
+            tensor.copy_(_layer_tensor(state_dict, key))
+    return encoder

@@ -16,6 +16,15 @@ ShardedCsrTuple = tuple[
     list[int],
     list[int],
 ]
+ShardedCsrWithTokensTuple = tuple[
+    NDArray[np.int64],
+    NDArray[np.float32],
+    NDArray[np.int64],
+    list[int],
+    list[int],
+    NDArray[np.uint32] | None,
+    NDArray[np.int64] | None,
+]
 
 TextInput = pa.StringArray | pa.LargeStringArray | pa.ChunkedArray | Sequence[str]
 
@@ -57,7 +66,8 @@ class NativeFeaturizer:
         texts: TextInput,
         tier_specs: Sequence[TierSpecTuple],
         add_special_tokens: bool = False,
-    ) -> ShardedCsrTuple: ...
+        return_tokens: bool = False,
+    ) -> ShardedCsrWithTokensTuple: ...
     def flat_tokens_to_sharded_csr(
         self,
         flat_tokens: NDArray[np.uint32],
@@ -119,4 +129,20 @@ def embedding_bag_u8_cpu(
     indices: NDArray[np.int64],
     offsets: NDArray[np.int64],
     weights: NDArray[np.float32],
+) -> NDArray[np.float32]: ...
+def sequence_encoder_cpu(
+    featurizer: NativeFeaturizer | None,
+    flat_tokens: NDArray[np.uint32],
+    doc_offsets: NDArray[np.int64],
+    unigram_vidx: NDArray[np.int32],
+    qtable: NDArray[np.uint8],
+    scales: NDArray[np.float32],
+    biases: NDArray[np.float32],
+    proj_bias: NDArray[np.float32],
+    oov_row: NDArray[np.float32],
+    state_dim: int,
+    max_ngram_length: int = 0,
+    max_tokens: int | None = None,
+    num_threads: int = 0,
+    total_vocab: int | None = None,
 ) -> NDArray[np.float32]: ...
